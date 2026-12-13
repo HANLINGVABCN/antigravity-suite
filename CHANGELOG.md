@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.6 — 2026-12-13
+
+- 适配 Antigravity v2.40.0+ 本地 Web Hub 入口协议由 `https://` 切换为 `http://` 的变更：`process_supervisor.py` 端口识别同时支持匹配 `http://` 与 `https://` 日志地址并自动记录 `active_scheme`，同时过滤 `Host bridge` 行防止误抓桥接端口；进程停止、退出或未就绪时自动重置协议状态。
+- 网关反代（`gateway.py`）、账号探活（`auth_probe.py`）与原生订阅隧道（`stream_transport.py`）均优先采用实际检测到的 `active_scheme` 并动态调整 TLS 选项，在配置仍保持默认 `backend_scheme: https` 的情况下自动兼容新版 `http://` 与旧版 `https://` 引擎，修复升级到 Antigravity 2.40.0 后启动超时报「未检测到 Web IDE 端口」的问题。
+
 ## 0.10.5 — 2026-11-28
 
 - 将控制管理大厅主界面、弹窗与状态提示条统一按 80% 比例缩放，提升信息密度与同屏展示数量，并同步适配窄屏与弹窗高度边界。

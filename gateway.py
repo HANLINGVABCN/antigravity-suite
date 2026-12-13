@@ -63,6 +63,16 @@ def inject_csrf_token(data, token):
     return EMPTY_CSRF_RE.sub(lambda m: m.group(1) + encoded, data, count=1)
 
 
+def _backend_scheme(state):
+    return getattr(state.supervisor, 'active_scheme', None) or state.cfg.get('backend_scheme', 'https')
+
+
+def _backend_ssl(state, scheme):
+    if scheme != 'https':
+        return None
+    return None if state.cfg.get('backend_verify_tls') else False
+
+
 async def _refresh_upstream_port(state, failed_port):
     refresh = getattr(state.supervisor, 'refresh_runtime', None)
     if callable(refresh):
@@ -90,7 +100,7 @@ async def proxy(request, _retried=False):
         if request.path == '/' and request.method == 'GET':
             raise web.HTTPFound('/?portal=1')
         return web.json_response({'ok': False, 'error': '核心引擎尚未就绪'}, status=503)
-    scheme = state.cfg.get('backend_scheme', 'https')
+    scheme = _backend_scheme(state)
     target = '%s://127.0.0.1:%d' % (scheme, port)
     url = URL(target + request.raw_path, encoded=True)
     headers = clean_headers(request.headers)
@@ -104,7 +114,7 @@ async def proxy(request, _retried=False):
     native=[k[len(cookie_prefix):]+'='+v.coded_value for k,v in cookies.items() if k.startswith(cookie_prefix)]
     if native: headers['Cookie'] = '; '.join(native)
     else: headers.pop('Cookie', None)
-    ssl_option = None if state.cfg.get('backend_verify_tls') else False
+    ssl_option = _backend_ssl(state, scheme)
     if request.headers.get('Upgrade', '').lower() == 'websocket':
         return await websocket(request, url, headers, ssl_option)
     inject = request.method == 'GET' and (request.path == '/' or 'text/html' in request.headers.get('Accept', ''))
@@ -218,14 +228,15 @@ async def websocket(request, url, headers, ssl_option):
         logging.warning('WebSocket 连接 %s 失败: %s: %s', url.path, type(error).__name__, error)
         new_port = await _refresh_upstream_port(state, url.port)
         if new_port:
-            scheme = state.cfg.get('backend_scheme', 'https')
+            scheme = _backend_scheme(state)
+            retry_ssl = _backend_ssl(state, scheme)
             target = '%s://127.0.0.1:%d' % (scheme, new_port)
             retry_url = URL(target + request.raw_path, encoded=True)
             headers['Host'] = '127.0.0.1:%d' % new_port
             for k in ['Origin', 'Referer', 'X-Forwarded-Host']:
                 if k in headers: headers[k] = target + ('/' if k == 'Referer' else '')
             try:
-                remote = await state.http.ws_connect(retry_url, headers=headers, protocols=protocols, ssl=ssl_option,
+                remote = await state.http.ws_connect(retry_url, headers=headers, protocols=protocols, ssl=retry_ssl,
                                                     autoping=False, max_msg_size=0)
             except (ClientError, OSError, asyncio.TimeoutError, AttributeError):
                 return web.json_response({'ok': False, 'error': 'WebSocket 连接失败'}, status=502)

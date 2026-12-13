@@ -29,7 +29,8 @@ async def subscription(request):
         if len(body)>1024*1024:raise ValueError('Subscription body exceeds limit')
         fields=message.get('headers',{})
         if not isinstance(fields,dict):raise ValueError('Invalid subscription headers')
-        target='%s://127.0.0.1:%d'%(state.cfg.get('backend_scheme','https'),port)
+        scheme=getattr(state.supervisor,'active_scheme',None) or state.cfg.get('backend_scheme','https')
+        target='%s://127.0.0.1:%d'%(scheme,port)
         headers=CIMultiDict(Host='127.0.0.1:'+str(port),Origin=target)
         allowed={'content-type','connect-protocol-version','connect-timeout-ms','connect-content-encoding','connect-accept-encoding','grpc-encoding','grpc-accept-encoding','x-codeium-csrf-token','x-codeium-client-version','x-codeium-client-id','x-codeium-api-key'}
         for name,value in fields.items():
@@ -41,7 +42,7 @@ async def subscription(request):
         if native:headers['Cookie']='; '.join(native)
         headers['Accept-Encoding']='identity'
         async def forward():
-            timeout=aiohttp.ClientTimeout(total=None,sock_connect=10);ssl=None if state.cfg.get('backend_verify_tls') else False
+            timeout=aiohttp.ClientTimeout(total=None,sock_connect=10);ssl=(None if state.cfg.get('backend_verify_tls') else False) if scheme=='https' else None
             client=getattr(state,'stream_http',None) or state.http
             async with client.post(target+PREFIX+method,data=body,headers=headers,ssl=ssl,timeout=timeout,auto_decompress=False) as upstream:
                 response_headers={k:v for k,v in upstream.headers.items() if k.lower() in ('content-type','grpc-status','grpc-message','connect-protocol-version','connect-content-encoding','connect-accept-encoding','grpc-encoding')}

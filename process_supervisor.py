@@ -18,7 +18,7 @@ class ProcessSupervisor:
         self.display=display
         self.runtime_home=Path(runtime_home or Path.home())
         self.log_path=Path(log_path or self.runtime_home/'.config/Antigravity/logs/main.log')
-        self.process=None; self.active_port=None; self.current_proxy_url=None
+        self.process=None; self.active_port=None; self.active_scheme=None; self.current_proxy_url=None
         self.is_restarting=False; self.last_error=''; self._running=True
         self.exit_sequence=0
         self._lock=threading.RLock(); self._monitor_thread=None; self._xvfb=None
@@ -46,6 +46,7 @@ class ProcessSupervisor:
             existing=self.find_existing()
             if not existing:return False
             self.process=ExistingProcess(existing);self.active_port=self.detect_port_from_log()
+            if not self.active_port:self.active_scheme=None
             from process_tracking import process_environment
             environment=process_environment(existing,('https_proxy','HTTPS_PROXY'))
             self.current_proxy_url=environment.get('https_proxy') or environment.get('HTTPS_PROXY')
@@ -56,10 +57,11 @@ class ProcessSupervisor:
         with self._lock:
             if self.is_restarting:return
             if self.process and self.process.poll() is not None:
-                self.process=None;self.active_port=None;self.exit_sequence+=1
+                self.process=None;self.active_port=None;self.active_scheme=None;self.exit_sequence+=1
             if self.process is None and adopt:self.adopt_existing()
             if self.process and self.process.poll() is None:
                 self.active_port=self.detect_port_from_log()
+                if not self.active_port:self.active_scheme=None
     def _start_monitor(self):
         if not self._monitor_thread or not self._monitor_thread.is_alive():
             self._monitor_thread=threading.Thread(target=self._monitor_loop,daemon=True);self._monitor_thread.start()
@@ -85,12 +87,17 @@ class ProcessSupervisor:
             f.seek(max(0,self.log_path.stat().st_size-131072))
             content=f.read().decode('utf-8',errors='ignore')
         owned=process_ports(self.process.pid)
-        for text in reversed(re.findall(r'https://127\.0\.0\.1:(\d+)/',content)):
-            p=int(text)
-            if not 1<=p<=65535 or p not in owned: continue
-            with socket.socket() as s:
-                s.settimeout(.15)
-                if s.connect_ex(('127.0.0.1',p))==0: return p
+        for line in reversed(content.splitlines()):
+            lower=line.lower()
+            if 'host bridge' in lower or 'host_bridge_url' in lower: continue
+            for scheme,text in reversed(re.findall(r'(https?)://127\.0\.0\.1:(\d+)/',line)):
+                p=int(text)
+                if not 1<=p<=65535 or p not in owned: continue
+                with socket.socket() as s:
+                    s.settimeout(.15)
+                    if s.connect_ex(('127.0.0.1',p))==0:
+                        self.active_scheme=scheme
+                        return p
         return None
     def start_antigravity(self,proxy_url=None):
         with self._lock:
@@ -134,7 +141,7 @@ class ProcessSupervisor:
             fd=os.open(log,os.O_CREAT|os.O_APPEND|os.O_WRONLY,0o600)
             with os.fdopen(fd,'ab') as out:
                 self.process=subprocess.Popen(cmd,env=env,cwd=self.runtime_home/'workspace',stdout=out,stderr=out,start_new_session=True,**user_arguments)
-            self.current_proxy_url=proxy_url; self.active_port=None; self.last_error=''
+            self.current_proxy_url=proxy_url; self.active_port=None; self.active_scheme=None; self.last_error=''
             for _ in range(90):
                 if self.process.poll() is not None:
                     self.last_error='反重力进程退出，请查看 '+str(log)
@@ -154,7 +161,7 @@ class ProcessSupervisor:
             if p is None:
                 existing=self.find_existing()
                 if existing:p=ExistingProcess(existing)
-            self.process=None;self.active_port=None
+            self.process=None;self.active_port=None;self.active_scheme=None
             stop_process(p)
             if self._temp:self._temp.cleanup();self._temp=None
     def restart(self,proxy_url=None):

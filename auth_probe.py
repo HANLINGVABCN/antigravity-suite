@@ -17,13 +17,14 @@ async def auth_status(state, force=False, progress=None):
         return cached[2]
     started=time.monotonic();stage='page';present=None;http_status=None;result=None
     timeout_value=max(.05,min(60,float(state.cfg.get('auth_probe_timeout',30))))
-    ssl_option=None if state.cfg.get('backend_verify_tls') else False
     for attempt in range(1,3):
         try:
             stage='page';http_status=None
             if attempt>1 and hasattr(state.supervisor,'detect_port_from_log'):
                 port=await asyncio.to_thread(state.supervisor.detect_port_from_log) or port
-            target='%s://127.0.0.1:%d'%(state.cfg.get('backend_scheme','https'),port)
+            scheme=getattr(state.supervisor,'active_scheme',None) or state.cfg.get('backend_scheme','https')
+            ssl_option=(None if state.cfg.get('backend_verify_tls') else False) if scheme=='https' else None
+            target='%s://127.0.0.1:%d'%(scheme,port)
             def report(name):
                 nonlocal stage,http_status
                 stage=name;http_status=None
