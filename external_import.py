@@ -141,13 +141,17 @@ def export_external(profiles,p_id,format):
     if not profile:raise ValueError('档案不存在')
     folder=profiles.profile_dir(p_id)
     home=profiles.home_for(p_id)
+    from account_storage import parse_token_bytes,read_working_bytes
     file=folder/'store/jetski-standalone-oauth-token'
-    working=home/'.gemini/jetski-standalone-oauth-token'
+    raw=None
     if profiles.native_runtime.spec_for(p_id) or profiles.bound_profile==p_id:
-        token=profiles.installed_token(working)
-        if token and profiles.account_matches(p_id,token):file=working
-    if not file.is_file() or file.stat().st_size>1024*1024:raise ValueError('这个配置没有可导出的 Google 登录凭据，请先完成授权')
-    try:value=json.loads(file.read_text(encoding='utf-8'))
+        working_raw=read_working_bytes(home)
+        token=parse_token_bytes(working_raw)
+        if token and profiles.account_matches(p_id,token):raw=working_raw
+    if raw is None:
+        if not file.is_file() or file.stat().st_size>1024*1024:raise ValueError('这个配置没有可导出的 Google 登录凭据，请先完成授权')
+        raw=file.read_bytes()
+    try:value=json.loads(raw.decode('utf-8'))
     except (ValueError,UnicodeError):raise ValueError('登录凭据文件格式无效')
     if not isinstance(value,dict) or not isinstance(value.get('token'),dict):raise ValueError('登录凭据文件格式无效')
     if value.get('auth_method','consumer')!='consumer':raise ValueError('此授权类型暂不支持 CPA / Sub2API 导出')

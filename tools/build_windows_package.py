@@ -65,6 +65,7 @@ HIDDEN_IMPORTS = [
     'platform_support.fs',
     'platform_support.paths',
     'platform_support.win32',
+    'platform_support.win_cred',
     'platform_support.win_shortcuts',
     'pystray._win32',
     'PIL._tkinter_finder',

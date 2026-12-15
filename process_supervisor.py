@@ -12,7 +12,8 @@ import hashlib
 from pathlib import Path
 from discovery import engine_processes,config_dir_for
 from platform_support.fs import ensure_private_dir, open_log_nofollow, safe_ensure_dir
-from platform_support.win32 import wait_lockfile_released
+from platform_support.win32 import wait_lockfile_released, win_stop_credential_writers
+from platform_support.win_cred import is_windows_native_home
 from process_tracking import ExistingProcess,stop_process,process_ports,process_csrf_token
 
 IS_WINDOWS = sys.platform == 'win32'
@@ -256,6 +257,8 @@ class ProcessSupervisor:
             self.process=None;self.active_port=None;self.active_scheme=None
             stop_process(p)
             if IS_WINDOWS:
+                if self.native and is_windows_native_home(self.runtime_home):
+                    win_stop_credential_writers(self.antigravity_bin)
                 wait_lockfile_released(self.config_dir)
             if self._temp:self._temp.cleanup();self._temp=None
     def restart(self,proxy_url=None):

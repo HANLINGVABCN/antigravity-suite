@@ -630,6 +630,68 @@ def win_stop_process(process, grace_period=6, config_dir=None):
         wait_lockfile_released(config_dir)
 
 
+def win_stop_credential_writers(binary_path=None, timeout=6.0):
+    """Stop any remaining Antigravity.exe or language_server.exe processes that could rewrite WinCred."""
+    psutil = _psutil()
+    if psutil is None or not IS_WINDOWS:
+        return 0
+    install_dir = Path(binary_path).resolve().parent if binary_path else None
+    install_dir_lower = str(install_dir).lower() if install_dir else None
+    install_prefix = (install_dir_lower.rstrip('\\/') + os.sep) if install_dir_lower else None
+    matched = []
+    for proc in psutil.process_iter(['pid', 'name']):
+        try:
+            name = (proc.info.get('name') or '').lower()
+            is_app = name == 'antigravity.exe'
+            is_ls = name.startswith('language_server') and name.endswith('.exe')
+            if not (is_app or is_ls):
+                continue
+            try:
+                exe = proc.exe()
+            except Exception:
+                exe = ''
+            if install_prefix:
+                if not exe:
+                    continue
+                exe_lower = str(Path(exe).resolve()).lower()
+                if not exe_lower.startswith(install_prefix):
+                    continue
+            elif is_ls:
+                try:
+                    cmd = ' '.join(proc.cmdline() or []).lower()
+                except Exception:
+                    cmd = ''
+                if 'antigravity' not in cmd:
+                    continue
+            matched.append(proc)
+        except Exception:
+            continue
+    if not matched:
+        return 0
+    for proc in matched:
+        try:
+            if (proc.info.get('name') or '').lower() == 'antigravity.exe':
+                _send_wm_close(proc.pid)
+        except Exception:
+            pass
+    _, alive = psutil.wait_procs(matched, timeout=min(2.5, timeout))
+    for proc in alive:
+        try:
+            proc.terminate()
+        except Exception:
+            continue
+    if alive:
+        _, still_alive = psutil.wait_procs(alive, timeout=max(2.0, timeout - 2.5))
+        for proc in still_alive:
+            try:
+                proc.kill()
+            except Exception:
+                continue
+        if still_alive:
+            psutil.wait_procs(still_alive, timeout=1.5)
+    return len(matched)
+
+
 def win_stop_cli(binary_path=None):
     """Stop running agy.exe CLI processes owned by the current user."""
     psutil = _psutil()
@@ -780,7 +842,15 @@ def win_discover(cfg, home_candidates=None, binary_candidates=None):
             continue
         seen_homes.add(key)
         token = home_r / '.gemini' / 'jetski-standalone-oauth-token'
-        if not home_r.is_dir() or not (config_r.is_dir() or token.is_file()):
+        has_wincred = False
+        if IS_WINDOWS:
+            try:
+                from platform_support.win_cred import is_windows_native_home, read_win_credential
+                if is_windows_native_home(home_r):
+                    has_wincred = read_win_credential() is not None
+            except Exception:
+                has_wincred = False
+        if not home_r.is_dir() or not (config_r.is_dir() or token.is_file() or has_wincred):
             continue
         binary = proc['executable'] if proc and any(r['path'].lower() == proc['executable'].lower() and r['usable'] for r in reports) else selected
         results.append(dict(

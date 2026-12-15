@@ -93,21 +93,12 @@ class ProfileManager:
     def refresh_existing_metadata(self,p_id):
         item=self.get_profile(p_id)
         if not item or item.get('kind')!='existing':return
-        token=Path(item['native_home'])/'.gemini/jetski-standalone-oauth-token'
         email='未登录';present=False
         try:
-            if token.is_file() and token.stat().st_size<=1024*1024:
-                value=json.loads(token.read_text(encoding='utf-8'))
-                if isinstance(value,dict):
-                    present=bool(value.get('token',{}).get('refresh_token'))
-                    candidate=value.get('id_token_email')
-                    if not candidate and isinstance(value.get('id_token'),str):
-                        try:
-                            encoded=value['id_token'].split('.')[1]
-                            payload=json.loads(base64.urlsafe_b64decode(encoded+'='*(-len(encoded)%4)))
-                            candidate=payload.get('email')
-                        except (ValueError,IndexError,TypeError):pass
-                    email=candidate if isinstance(candidate,str) and len(candidate)<=320 else '未登录'
+            token_info=self.installed_token_for_home(item['native_home'])
+            if token_info:
+                present=True
+                email=token_info['email'] or '未登录'
         except (OSError,ValueError,TypeError,AttributeError):pass
         if item.get('email')!=email or item.get('token_present')!=present:
             item.update(email=email,token_present=present);self._save()
@@ -137,6 +128,11 @@ class ProfileManager:
                 full_fingerprint=hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=True).encode()).hexdigest())
         except (OSError,ValueError,TypeError,AttributeError):return None
 
+    @staticmethod
+    def installed_token_for_home(home):
+        from account_storage import parse_working_token
+        return parse_working_token(home)
+
     def saved_token_metadata(self, profile_id):
         folder=self.profile_dir(profile_id)
         current=self.installed_token(folder/'store/jetski-standalone-oauth-token')
@@ -156,14 +152,20 @@ class ProfileManager:
         candidates.sort(key=lambda p:p['id']!=preferred_id)
         return next((p for p in candidates if self.account_matches(p['id'],token)),None)
 
+    def find_saved_account_by_fingerprint(self, token, preferred_id=None):
+        if not token or not token.get('fingerprint'):return None
+        candidates=[p for p in self.profiles if not p.get('internal_runtime') and not p.get('pending_native_import') and p.get('kind')!='existing']
+        candidates.sort(key=lambda p:p['id']!=preferred_id)
+        return next((p for p in candidates if any(value['fingerprint']==token['fingerprint'] for value in self.saved_token_metadata(p['id']))),None)
+
     def capture_installed_account(self, profile, native, expected_token=None):
-        from account_storage import TOKEN,read_bytes,write_bytes,working_file
-        source=working_file(native['native_home'])
-        metadata=self.installed_token(source)
+        from account_storage import TOKEN,parse_token_bytes,read_working_bytes,write_bytes
+        home=native['native_home']
+        value=read_working_bytes(home)
+        metadata=parse_token_bytes(value)
         if not metadata or (expected_token and metadata['full_fingerprint']!=expected_token['full_fingerprint']):
             raise ValueError('原生登录在提取期间发生变化，请稍后重试')
-        value=read_bytes(source)
-        if self.installed_token(source)!=metadata:raise ValueError('原生登录正在更新，请稍后重试')
+        if parse_token_bytes(read_working_bytes(home))!=metadata:raise ValueError('原生登录正在更新，请稍后重试')
         write_bytes(self.profile_dir(profile['id'])/'store'/TOKEN,value)
 
     def import_installed_accounts_once(self, machine_name=None):
@@ -175,7 +177,7 @@ class ProfileManager:
         original_binding=copy.deepcopy(self.native_runtime.binding)
         try:
             for native in self.native_runtime.installations:
-                token=self.installed_token(Path(native['native_home'])/'.gemini/jetski-standalone-oauth-token')
+                token=self.installed_token_for_home(native['native_home'])
                 if not token:continue
                 candidates=[p for p in self.profiles if p.get('kind')!='existing' and not p.get('internal_runtime')]
                 binding=self.native_runtime.binding
@@ -254,14 +256,15 @@ class ProfileManager:
         return item
 
     def renew_session_token(self, p_id, native, expected):
+        from account_storage import parse_token_bytes,read_working_bytes
         binding=self.native_runtime.binding
         if binding and (binding['profile_id']!=p_id or binding['native']['id']!=native['id']):raise ValueError('不能将当前凭据写入其他登录存档')
         if self.bound_profile is not None and self.bound_profile!=p_id:raise ValueError('不能将当前凭据写入其他登录存档')
         if not self.account_matches(p_id,expected):raise ValueError('当前登录与存档不匹配')
-        file=Path(native['native_home'])/'.gemini/jetski-standalone-oauth-token'
-        metadata=self.installed_token(file)
+        raw=read_working_bytes(native['native_home'])
+        metadata=parse_token_bytes(raw)
         if not metadata or metadata['full_fingerprint']!=expected['full_fingerprint']:raise ValueError('凭据仍在更新，请稍后重试')
-        value=json.loads(file.read_text(encoding='utf-8'))
+        value=json.loads(raw.decode('utf-8'))
         if hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=True).encode()).hexdigest()!=expected['full_fingerprint']:raise ValueError('凭据仍在更新，请稍后重试')
         folder=self.profile_dir(p_id)
         atomic_json(folder/'store/jetski-standalone-oauth-token',value)
@@ -302,13 +305,12 @@ class ProfileManager:
         return saved
 
     def restore_profile(self,p_id):
-        from account_storage import archive_bytes,working_file,read_bytes,write_bytes
+        from account_storage import archive_bytes,read_working_bytes,write_working_bytes
         if self.native_runtime.selected or self.native_runtime.spec_for(p_id):
             self.native_runtime.activate(p_id);self.bind_home(p_id);return True
         self.bind_home(p_id)
-        target=working_file(self.home)
         value=archive_bytes(self,p_id)
-        if read_bytes(target)!=value:write_bytes(target,value)
+        if read_working_bytes(self.home)!=value:write_working_bytes(self.home,value)
         return True
 
     def export_profile(self,p_id,output_path,proxy=None,include_history=False):

@@ -5,6 +5,13 @@ import json
 from pathlib import Path
 
 from platform_support.fs import atomic_write_bytes, safe_ensure_dir, unlink_with_retry
+from platform_support.paths import default_config_dir
+from platform_support.win_cred import (
+    is_windows_native_home,
+    read_win_credential,
+    sync_windows_profile_files,
+    write_win_credential,
+)
 
 TOKEN='jetski-standalone-oauth-token'
 
@@ -65,14 +72,38 @@ def archive_bytes(manager,identifier):
 def working_file(home):return Path(home)/'.gemini'/TOKEN
 
 
+def read_working_bytes(home):
+    """Read the active Antigravity credential (Windows Credential Manager first on native Windows)."""
+    if is_windows_native_home(home):
+        cred = read_win_credential()
+        if cred is not None:
+            return cred
+    return read_bytes(working_file(home))
+
+
+def parse_working_token(home):
+    return parse_token_bytes(read_working_bytes(home))
+
+
+def write_working_bytes(home, value, uid=None, config_dir=None, email=None):
+    """Write (or clear) active Antigravity credential across WinCred + profile files + fallback file."""
+    if is_windows_native_home(home):
+        write_win_credential(value)
+        resolved_email = email
+        if resolved_email is None and value is not None:
+            meta = parse_token_bytes(value)
+            resolved_email = meta.get('email') if meta else None
+        sync_windows_profile_files(config_dir or default_config_dir(home), email=resolved_email, clear_scope=True)
+    write_bytes(working_file(home), value, uid=uid)
+
+
 def save_current(manager,identifier):
     profile=manager.get_profile(identifier)
     if not profile:return False
     if manager.bound_profile not in (None,identifier):return False
     binding=manager.native_runtime.binding
     if binding and binding['profile_id']!=identifier and profile.get('kind')!='existing':return False
-    current=working_file(manager.home_for(identifier))
-    value=read_bytes(current)
+    value=read_working_bytes(manager.home_for(identifier))
     token=parse_token_bytes(value)
     if not token:return False
     if profile.get('kind')!='existing' and not manager.account_matches(identifier,token):return False
