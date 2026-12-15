@@ -42,10 +42,12 @@ def _ps_quote(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _run_powershell(script):
+def _run_powershell(script, stdin_text=None, timeout=20):
     if sys.platform != 'win32':
         raise RuntimeError('仅支持 Windows 系统操作快捷方式')
-    kwargs = dict(capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15)
+    kwargs = dict(capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
+    if stdin_text is not None:
+        kwargs['input'] = stdin_text
     if hasattr(subprocess, 'CREATE_NO_WINDOW'):
         kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
     result = subprocess.run(
@@ -55,6 +57,46 @@ def _run_powershell(script):
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or 'PowerShell 操作快捷方式失败')
     return result.stdout.strip()
+
+
+def read_shortcuts_batch(lnk_paths):
+    """Read metadata for many Windows .lnk files in ONE PowerShell invocation (~0.3s vs minutes)."""
+    paths = [str(Path(p).resolve()) for p in lnk_paths]
+    if not paths:
+        return {}
+    script = (
+        '[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false);'
+        '[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);'
+        '$raw=[Console]::In.ReadToEnd();'
+        '$paths=ConvertFrom-Json $raw;'
+        'if ($paths -is [string]) { $paths = @($paths) };'
+        '$ws=New-Object -ComObject WScript.Shell;'
+        '$out=@{};'
+        'foreach ($p in $paths) {'
+        '  try {'
+        '    $s=$ws.CreateShortcut($p);'
+        '    $out[$p]=@{target_path=$s.TargetPath;arguments=$s.Arguments;'
+        '      working_directory=$s.WorkingDirectory;icon_location=$s.IconLocation;description=$s.Description};'
+        '  } catch {}'
+        '};'
+        '$out | ConvertTo-Json -Compress -Depth 4'
+    )
+    output = _run_powershell(script, stdin_text=json.dumps(paths, ensure_ascii=False), timeout=25)
+    parsed = json.loads(output) if output else {}
+    if not isinstance(parsed, dict):
+        return {}
+    result = {}
+    for key, data in parsed.items():
+        if not isinstance(data, dict):
+            continue
+        result[key.lower()] = {
+            'target_path': str(data.get('target_path') or ''),
+            'arguments': str(data.get('arguments') or ''),
+            'working_directory': str(data.get('working_directory') or ''),
+            'icon_location': str(data.get('icon_location') or ''),
+            'description': str(data.get('description') or ''),
+        }
+    return result
 
 
 def read_shortcut(lnk_path):
@@ -205,8 +247,19 @@ def preserved_shortcut_args(data_dir):
 
 def find_antigravity_shortcuts(antigravity_bin=None, search_dirs=None, reader=read_shortcut):
     dirs = search_dirs if search_dirs is not None else shortcut_search_dirs()
+    lnk_files = _iter_lnk_files(dirs)
     matches = []
-    for lnk in _iter_lnk_files(dirs):
+    if reader is read_shortcut and sys.platform == 'win32' and len(lnk_files) > 1:
+        try:
+            batch = read_shortcuts_batch(lnk_files)
+            for lnk in lnk_files:
+                meta = batch.get(str(lnk.resolve()).lower())
+                if meta and _is_antigravity_shortcut(meta, antigravity_bin):
+                    matches.append((lnk, meta))
+            return matches
+        except Exception:
+            pass
+    for lnk in lnk_files:
         try:
             meta = reader(lnk)
         except Exception:

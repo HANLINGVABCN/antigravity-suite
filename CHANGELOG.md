@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0 — 2026-12-15
+
+- **新增多账号实时额度查看与极少 Token 预热刷新周期功能**（[quota_service.py](quota_service.py)，Linux 与 Windows 本地版统一支持）：
+  - **官方配额查询**：自动从本机已安装的 Antigravity 本体（`app.asar` 与 `language_server`）提取同源官方 Hub 版本号与 Piper CL 构造出站指纹（支持基准兜底），通过各账号独立绑定的出站代理（`OutboundProxy`，绝不回退直连）调用 `loadCodeAssist`、`daily-cloudcode-pa` 的 `retrieveUserQuotaSummary` 与 `fetchAvailableModels`（规避生产端点 Gemini 额度反转问题）。
+  - **直观额度进度条与订阅标识**：账号卡片实时展示订阅等级标签（`PRO` / `ULTRA` / `PLUS` / `FREE`）及各模型组 5H / 周配额进度条、剩余百分比与重置倒计时（如 `Gemini 5H`、`Gemini 周配额`、`Claude/GPT 5H`、`Claude/GPT 周配额`），本地持久化非敏感配额缓存（`quota-cache.json`）打开即显；顶栏新增「📊 刷新全部额度」一键批量刷新。
+  - **极少 Token 预热刷新周期（一键预热）**：每张账号卡片新增「🔥 预热周期」按钮（各 5H 模型组亦支持单独点击「预热」），顶栏新增「🔥 一键预热」批量预热；严格从该账号实时可用模型列表中挑选最轻量的活跃模型，通过账号绑定代理发送 `maxOutputTokens: 1` 的极简请求（若思考模型要求则自动退回最小思考预算）提前启动 5H / 周配额倒计时，并在预热完成后立即回刷最新倒计时；批量「一键预热」会自动跳过已在计时中的周期避免多余消耗。
+- **大幅提速 Windows 安装收尾与覆盖升级体验**：
+  - [platform_support/win_shortcuts.py](platform_support/win_shortcuts.py) 新增单次 PowerShell 批量快捷方式扫描（`read_shortcuts_batch`），将安装收尾阶段扫描桌面/开始菜单快捷方式的耗时从 **2–3 分钟** 压缩至 **1 秒以内**。
+  - [packaging/windows/AntigravitySuite.iss](packaging/windows/AntigravitySuite.iss) 新增 `PrepareToInstall` 自动清理正在运行的旧版 `AntigravitySuite.exe` 进程，覆盖升级不再弹出 `unable to automatically close all applications` 错误窗。
+
 ## 0.12.2 — 2026-12-15
 
 - **彻底修复 Windows 本地版切换账号无效（重启后始终仍是旧账号）的核心根因**：

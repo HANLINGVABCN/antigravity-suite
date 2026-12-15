@@ -74,6 +74,8 @@ class SuiteState:
         self.active=cfg.get('active_profile_id'); self.loaded=None; self.busy=False; self.last_error=''
         self.lock=asyncio.Lock(); self.pending_oauth={}; self.login_attempts={}; self.http=None
         self.launch_task=None; self.starting_profile_id=None; self.diagnostics={}; self.detection_tasks={}
+        from quota_service import load_quota_cache
+        self.quotas=load_quota_cache(self.data); self.quota_tasks={}
         self.outbound_bridge=None; self.engine_proxy_url=None
         self.last_switch=0
         self._last_enforce_at=0
@@ -382,6 +384,57 @@ class SuiteState:
             except Exception:
                 self.diagnostics[target]=dict(status='abnormal',severity='error',reason='可能是检测进程、网络连接或凭据读取异常，请查看服务日志',checked_at=time.time())
         self.detection_tasks[target]=asyncio.create_task(detect())
+    def request_quota(self, target):
+        target=self.profiles.native_runtime.resolve(target)
+        if not self.profiles.get_profile(target): raise ValueError('档案不存在')
+        task=self.quota_tasks.get(target)
+        if task and not task.done(): return
+        prev=dict(self.quotas.get(target) or {})
+        prev.update(status='loading',error='',started_at=time.time())
+        self.quotas[target]=prev
+        async def run():
+            from quota_service import fetch_profile_quota,save_quota_cache
+            try:
+                result=await fetch_profile_quota(self,target)
+                if prev.get('last_warmup') and 'last_warmup' not in result:
+                    result['last_warmup']=prev['last_warmup']
+                self.quotas[target]=result
+                save_quota_cache(self.data,self.quotas)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failed=dict(prev)
+                failed.update(status='error',error=str(exc),fetched_at=time.time())
+                self.quotas[target]=failed
+                save_quota_cache(self.data,self.quotas)
+        self.quota_tasks[target]=asyncio.create_task(run())
+    def request_warmup(self, target, group='all', force=True):
+        if group not in ('all','gemini','claude'): raise ValueError('预热分组仅支持 all、gemini 或 claude')
+        target=self.profiles.native_runtime.resolve(target)
+        if not self.profiles.get_profile(target): raise ValueError('档案不存在')
+        task=self.quota_tasks.get(target)
+        if task and not task.done(): raise ValueError('该配置正在查询额度或预热中，请稍候')
+        prev=dict(self.quotas.get(target) or {})
+        prev.update(status='warming',error='',started_at=time.time())
+        self.quotas[target]=prev
+        async def run():
+            from quota_service import save_quota_cache,warmup_profile_quota
+            try:
+                result=await warmup_profile_quota(self,target,group=group,force=bool(force))
+                self.quotas[target]=result
+                save_quota_cache(self.data,self.quotas)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failed=dict(prev)
+                failed.update(
+                    status='ready' if prev.get('buckets') else 'error',
+                    error=str(exc),
+                    last_warmup=dict(at=time.time(),ok=False,skipped=False,summary='预热失败：'+str(exc),results=[]),
+                )
+                self.quotas[target]=failed
+                save_quota_cache(self.data,self.quotas)
+        self.quota_tasks[target]=asyncio.create_task(run())
     def request_open_login(self):
         if self.login_environment_open and self.supervisor.active_port and not self.busy:return
         if self.launch_task and not self.launch_task.done():return
@@ -520,6 +573,7 @@ class SuiteState:
                     default_profile_id=self.cfg.get('default_profile_id'),antigravity_ready=bool(port),
                     antigravity_port=port,active_port=port,busy=self.busy,last_error=self.last_error,
                     starting_profile_id=self.starting_profile_id,diagnostics=self.diagnostics,
+                    quotas=self.quotas,
                     privacy=dict(enabled=True,browser_external_connections='blocked',client_ip_headers='removed',profile_homes='shared'),
                     history=self.profiles.history.summary(),
                     common_runtime=self.profiles.native_runtime.status(),suite_version=((RESOURCE_DIR/'VERSION') if (RESOURCE_DIR/'VERSION').is_file() else (SUITE_DIR/'VERSION')).read_text(encoding='utf-8').strip(),
@@ -691,6 +745,9 @@ async def api(request):
                 await s.sync_native_login(force=True)
                 if s.active==p_id: await s.stop_and_save(); s.active=None
                 await asyncio.to_thread(s.profiles.delete_profile,p_id)
+                if s.quotas.pop(p_id,None) is not None:
+                    from quota_service import save_quota_cache
+                    save_quota_cache(s.data,s.quotas)
                 if s.cfg.get('default_profile_id')==p_id: s.cfg['default_profile_id']=None
                 s.persist()
             return ok()
@@ -700,6 +757,34 @@ async def api(request):
     if path=='profiles/detect' and method=='POST':
         s.request_detection(d.get('profile_id'))
         return web.json_response(dict(ok=True,status='checking'),status=202)
+    if path=='profiles/quota' and method=='POST':
+        if d.get('all'):
+            ids=[]
+            for item in s.profiles.list_profiles():
+                if item.get('kind')=='existing':continue
+                try:
+                    s.request_quota(item['id']);ids.append(item['id'])
+                except ValueError:pass
+            return web.json_response(dict(ok=True,status='loading',profile_ids=ids),status=202)
+        pid=d.get('profile_id')
+        s.request_quota(pid)
+        return web.json_response(dict(ok=True,status='loading',profile_ids=[pid]),status=202)
+    if path=='profiles/warmup' and method=='POST':
+        group=str(d.get('group') or 'all').strip().lower()
+        if group not in ('all','gemini','claude'):raise ValueError('预热分组仅支持 all、gemini 或 claude')
+        if d.get('all'):
+            force=bool(d.get('force',False))
+            ids=[]
+            for item in s.profiles.list_profiles():
+                if item.get('kind')=='existing':continue
+                try:
+                    s.request_warmup(item['id'],group=group,force=force);ids.append(item['id'])
+                except ValueError:pass
+            return web.json_response(dict(ok=True,status='warming',profile_ids=ids),status=202)
+        pid=d.get('profile_id')
+        force=bool(d.get('force',True))
+        s.request_warmup(pid,group=group,force=force)
+        return web.json_response(dict(ok=True,status='warming',profile_ids=[pid]),status=202)
     if path=='profiles/set-default' and method=='POST':
         p=d.get('profile_id')
         if p: s.profiles.profile_dir(p)

@@ -1,6 +1,6 @@
 ; Antigravity Suite Windows Installer (Inno Setup 6, per-user non-UAC)
 #ifndef AppVersion
-  #define AppVersion "0.12.2"
+  #define AppVersion "0.13.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\AntigravitySuite"
@@ -60,3 +60,15 @@ Filename: "{app}\AntigravitySuite.exe"; Description: "启动 Antigravity Suite �
 [UninstallRun]
 Filename: "{app}\AntigravitySuite.exe"; Parameters: "--restore-shortcuts"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreAntigravityShortcuts"
 Filename: "{app}\AntigravitySuite.exe"; Parameters: "--uninstall-autostart"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAntigravityAutostart"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  // Cleanly stop any running tray/overlay AntigravitySuite.exe before updating files
+  // so upgrades do not stall on Restart Manager ("unable to automatically close").
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM AntigravitySuite.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+end;
