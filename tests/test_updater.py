@@ -377,20 +377,23 @@ def test_windows_auto_update_rejects_bad_sha256_and_releases_lock(tmp_path, monk
 def test_windows_updater_marks_success_and_cleans_job_on_restart_with_new_version(tmp_path):
     from suite_updater import SuiteUpdater
 
-    app = create_app(config(tmp_path), supervisor=FakeSupervisor())
-    state = app['state']
-    root = state.data / 'updates'
-    job_dir = root / 'winjob123'
-    job_dir.mkdir(parents=True)
-    (job_dir / 'setup.exe').write_bytes(b'MZ')
-    (root / 'update.lock').write_text('winjob123', encoding='utf-8')
-    current_ver = state.updater.current_version()
-    atomic_json(root / 'status.json', dict(job_id='winjob123', phase='restarting', target_version=current_ver, worker_pid=999999))
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        state = app['state']
+        root = state.data / 'updates'
+        job_dir = root / 'winjob123'
+        job_dir.mkdir(parents=True)
+        (job_dir / 'setup.exe').write_bytes(b'MZ')
+        (root / 'update.lock').write_text('winjob123', encoding='utf-8')
+        current_ver = state.updater.current_version()
+        atomic_json(root / 'status.json', dict(job_id='winjob123', phase='restarting', target_version=current_ver, worker_pid=999999))
 
-    reloaded = SuiteUpdater(state)
-    assert reloaded.job_status()['phase'] == 'success'
-    assert not (root / 'update.lock').exists()
-    assert not job_dir.exists()
+        reloaded = SuiteUpdater(state)
+        assert reloaded.job_status()['phase'] == 'success'
+        assert not (root / 'update.lock').exists()
+        assert not job_dir.exists()
+
+    asyncio.run(scenario())
 
 
 def test_windows_portable_zip_extraction_validates_paths(tmp_path):
