@@ -2,10 +2,12 @@
 import json
 import logging
 import threading
+import time
+import urllib.request
 from pathlib import Path
 
 from config import atomic_json
-from platform_support.win32 import open_portal_window
+from platform_support.win32 import is_pid_running, open_in_default_browser
 
 BG_DARK = '#0f172a'
 BG_CARD = '#1e293b'
@@ -48,13 +50,25 @@ def save_overlay_prefs(data_dir, prefs):
         pass
 
 
+def _overlay_api(url, method='GET', payload=None, timeout=1.5):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    data = json.dumps(payload).encode('utf-8') if payload is not None else None
+    headers = {'Content-Type': 'application/json'} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.status, json.loads(resp.read(1024 * 1024).decode('utf-8'))
+
+
 class FloatingOverlay:
     """Borderless topmost Tk floating pill + expandable account switcher."""
 
-    def __init__(self, server_thread, cfg, portal_url):
+    def __init__(self, server_thread, cfg, portal_url, api_base_url=None, parent_pid=None, on_open_window=None):
         self.server_thread = server_thread
         self.cfg = cfg
         self.portal_url = portal_url
+        self.base_url = (api_base_url or portal_url.split('/?', 1)[0]).rstrip('/')
+        self.parent_pid = int(parent_pid) if parent_pid else None
+        self.on_open_window = on_open_window
         self.data_dir = Path(cfg['data_dir'])
         self.prefs = load_overlay_prefs(self.data_dir)
 
@@ -64,6 +78,9 @@ class FloatingOverlay:
         self._drag_origin = None
         self._dragged = False
         self._last_render_key = None
+        self._remote_snap = None
+        self._remote_lock = threading.Lock()
+        self._poll_thread = None
 
         self.root = None
         self.pill_frame = None
@@ -85,7 +102,54 @@ class FloatingOverlay:
     def is_enabled(self):
         return self._visible_requested
 
+    def _start_remote_poller(self):
+        if self.server_thread is not None or self._poll_thread is not None:
+            return
+        def _loop():
+            consecutive_failures = 0
+            while not self._stop_requested.is_set():
+                if self.parent_pid and not is_pid_running(self.parent_pid):
+                    self._stop_requested.set()
+                    return
+                try:
+                    code, data = _overlay_api(self.base_url + '/__suite/api/status', timeout=1.5)
+                    if code == 200 and isinstance(data, dict):
+                        consecutive_failures = 0
+                        profiles = [
+                            p for p in (data.get('profiles') or [])
+                            if not p.get('internal_runtime') and p.get('kind') != 'existing'
+                        ]
+                        active_prof = data.get('active_profile')
+                        proxy = data.get('active_proxy')
+                        snap = dict(
+                            active_id=data.get('active_profile_id'),
+                            active_profile=active_prof,
+                            profiles=profiles,
+                            running=bool(data.get('engine_running')),
+                            ready=bool(data.get('antigravity_ready')),
+                            busy=bool(data.get('busy')),
+                            starting_id=data.get('starting_profile_id'),
+                            proxy_name=proxy.get('name') if isinstance(proxy, dict) else None,
+                            last_error=data.get('last_error') or '',
+                        )
+                        with self._remote_lock:
+                            self._remote_snap = snap
+                    else:
+                        consecutive_failures += 1
+                except Exception:
+                    consecutive_failures += 1
+                if consecutive_failures >= 5:
+                    self._stop_requested.set()
+                    return
+                self._stop_requested.wait(0.8)
+
+        self._poll_thread = threading.Thread(target=_loop, name='ag-overlay-poll', daemon=True)
+        self._poll_thread.start()
+
     def _snapshot(self):
+        if self.server_thread is None:
+            with self._remote_lock:
+                return dict(self._remote_snap) if self._remote_snap else None
         st = self.server_thread.state
         if not st:
             return None
@@ -115,7 +179,42 @@ class FloatingOverlay:
         except Exception:
             return None
 
+    def _open_window(self, path='/?portal=1'):
+        if callable(self.on_open_window):
+            try:
+                if self.on_open_window(path):
+                    return
+            except Exception as exc:
+                logging.warning('悬浮窗唤起主窗口失败：%s', exc)
+        def _req():
+            try:
+                _, res = _overlay_api(
+                    self.base_url + '/__suite/api/system/window',
+                    method='POST',
+                    payload={'action': 'show', 'path': path},
+                    timeout=2.0,
+                )
+                if res.get('handled'):
+                    return
+            except Exception:
+                pass
+            open_in_default_browser(self.base_url + path)
+        threading.Thread(target=_req, daemon=True).start()
+
     def _dispatch_switch(self, profile_id):
+        if self.server_thread is None:
+            def _req():
+                try:
+                    _overlay_api(
+                        self.base_url + '/__suite/api/profiles/switch',
+                        method='POST',
+                        payload={'profile_id': profile_id},
+                        timeout=3.0,
+                    )
+                except Exception as exc:
+                    logging.warning('悬浮窗切号失败：%s', exc)
+            threading.Thread(target=_req, daemon=True).start()
+            return
         st = self.server_thread.state
         if not st:
             return
@@ -127,10 +226,19 @@ class FloatingOverlay:
         self.server_thread.call_soon(_go)
 
     def _dispatch_toggle_engine(self):
+        snap = self._snapshot()
+        if self.server_thread is None:
+            endpoint = '/__suite/api/system/stop' if (snap and snap['running']) else '/__suite/api/system/start'
+            def _req():
+                try:
+                    _overlay_api(self.base_url + endpoint, method='POST', payload={}, timeout=4.0)
+                except Exception as exc:
+                    logging.warning('悬浮窗切换引擎失败：%s', exc)
+            threading.Thread(target=_req, daemon=True).start()
+            return
         st = self.server_thread.state
         if not st:
             return
-        snap = self._snapshot()
         if snap and snap['running']:
             async def _stop():
                 async with st.lock:
@@ -322,12 +430,11 @@ class FloatingOverlay:
                 ).pack(fill='x')
 
                 if is_ready:
-                    ide_url = self.portal_url.split('/?', 1)[0].rstrip('/') + '/'
                     tk.Button(
                         row, text='进入', width=5, relief='flat', bd=0,
                         bg='#10b981', fg='#042016', activebackground='#34d399', activeforeground='#042016',
                         font=('Microsoft YaHei UI', 8, 'bold'), cursor='hand2',
-                        command=lambda u=ide_url: open_portal_window(u, self.data_dir, title_hint=None),
+                        command=lambda: self._open_window('/'),
                     ).pack(side='right', padx=(4, 0))
                     tk.Button(
                         row, text='运行中', width=6, relief='flat', bd=0,
@@ -429,7 +536,7 @@ class FloatingOverlay:
         tk.Button(
             footer, text='打开管理大厅', relief='flat', bd=0, bg=BG_CARD, fg=TEXT_MAIN,
             font=('Microsoft YaHei UI', 8), padx=10, pady=4, cursor='hand2',
-            command=lambda: open_portal_window(self.portal_url, self.data_dir),
+            command=lambda: self._open_window('/?portal=1'),
         ).pack(side='right')
 
         self.only_running_var = tk.BooleanVar(value=bool(self.prefs.get('only_when_running', False)))
@@ -446,6 +553,7 @@ class FloatingOverlay:
         if not self._visible_requested:
             self.root.withdraw()
 
+        self._start_remote_poller()
         self.root.after(200, self._refresh_ui)
         try:
             self.root.mainloop()

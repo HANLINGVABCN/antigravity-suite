@@ -380,6 +380,7 @@ def test_frozen_exe_autostart_shortcuts_and_windows_builder_helpers(tmp_path):
 
     cmd = builder.build_pyinstaller_command(Path(__file__).parents[1], tmp_path / 'dist', tmp_path / 'work', ico, onedir=True)
     assert '--onedir' in cmd and '--noconsole' in cmd and 'windows_overlay' in cmd
+    assert 'windows_portal_window' in cmd and 'webview' in cmd and 'pythonnet' in cmd
 
     fake_bundle = tmp_path / 'bundle'
     (fake_bundle / '_internal').mkdir(parents=True)
@@ -433,47 +434,160 @@ def test_ensure_private_dir_omits_mode_0700_on_windows_and_preserves_on_posix(tm
     assert recorded[-1] == ('posix_dir', 0o700)
 
 
-def test_open_portal_window_uses_app_mode_focus_and_browser_fallback(tmp_path, monkeypatch):
+def test_windows_suite_user_dirs_include_data_and_native_control_cache(tmp_path):
     import platform_support.win32 as win32_mod
 
-    fake_edge = tmp_path / 'msedge.exe'
-    fake_edge.write_bytes(b'MZ')
     data_dir = tmp_path / 'suite-data'
+    fake_home = tmp_path / 'home'
+    data_dir.mkdir()
+    cache_dir = fake_home / '.cache' / 'antigravity-suite'
+    cache_dir.mkdir(parents=True)
 
-    cmd = win32_mod.build_portal_window_command('http://127.0.0.1:18888/?portal=1', data_dir=data_dir, browser_exe=fake_edge)
-    assert cmd[0] == str(fake_edge)
-    assert '--app=http://127.0.0.1:18888/?portal=1' in cmd
-    assert '--no-first-run' in cmd
-    assert any(arg.startswith('--user-data-dir=') for arg in cmd)
-    assert (data_dir / 'portal-window' / 'First Run').is_file()
+    dirs = win32_mod.windows_suite_user_dirs(data_dir, home=fake_home)
+    assert data_dir.resolve() in dirs
+    assert cache_dir.resolve() in dirs
+    assert win32_mod.find_inaccessible_suite_dirs(data_dir, home=fake_home) == []
 
-    monkeypatch.setattr(win32_mod, 'IS_WINDOWS', True)
-    monkeypatch.setattr(win32_mod, 'focus_window_by_title', lambda _t: True)
-    assert win32_mod.open_portal_window('http://127.0.0.1:18888/?portal=1', data_dir=data_dir) == 'focused'
 
-    spawned = []
-    monkeypatch.setattr(win32_mod, 'focus_window_by_title', lambda _t: False)
-    monkeypatch.setattr(win32_mod, 'find_app_mode_browser', lambda: str(fake_edge))
-    monkeypatch.setattr(win32_mod.subprocess, 'Popen', lambda c, **kw: spawned.append(c))
-    assert win32_mod.open_portal_window('http://127.0.0.1:18888/?portal=1', data_dir=data_dir) == 'app_window'
-    assert spawned and spawned[0][0] == str(fake_edge)
+def test_portal_window_controller_single_window_debounce_close_to_tray_and_quit(tmp_path, monkeypatch):
+    import windows_portal_window as wpw
 
-    opened = []
-    monkeypatch.setattr(win32_mod, 'find_app_mode_browser', lambda: None)
-    monkeypatch.setattr(win32_mod.webbrowser, 'open', lambda u: opened.append(u))
-    assert win32_mod.open_portal_window('http://127.0.0.1:18888/?portal=1', data_dir=data_dir) == 'browser'
-    assert opened == ['http://127.0.0.1:18888/?portal=1']
+    class FakeWindow:
+        def __init__(self, url):
+            self.url = url
+            self.shown = 0
+            self.restored = 0
+            self.hidden = 0
+            self.destroyed = 0
+            self.loaded = []
+            self.on_top = False
+
+        def get_current_url(self):
+            return self.url
+
+        def load_url(self, u):
+            self.url = u
+            self.loaded.append(u)
+
+        def show(self):
+            self.shown += 1
+
+        def restore(self):
+            self.restored += 1
+
+        def hide(self):
+            self.hidden += 1
+
+        def destroy(self):
+            self.destroyed += 1
+
+    monkeypatch.setattr(wpw, '_raise_window_foreground', lambda _w: True)
+    ctrl = wpw.PortalWindowController('http://127.0.0.1:18888', tmp_path)
+    win = FakeWindow('http://127.0.0.1:18888/?portal=1')
+    ctrl._window = win
+    ctrl._started.set()
+
+    # Clicking X hides to tray and cancels destruction.
+    assert ctrl._on_closing() is False
+    assert win.hidden == 1 and win.destroyed == 0
+
+    # Double-clicking tray rapidly coalesces without reloading or spawning duplicates.
+    assert ctrl.show('/?portal=1') is True
+    assert ctrl.show('/?portal=1') is True
+    assert win.shown == 1
+    assert win.loaded == []
+
+    # Switching route to '/' navigates the SAME single window.
+    assert ctrl.show('/') is True
+    assert win.loaded == ['http://127.0.0.1:18888/']
+    assert win.shown == 2
+
+    # External URLs are ignored safely.
+    assert ctrl.normalize_path('https://evil.example') is None
+
+    # Quitting from tray destroys the window cleanly and allows closing.
+    ctrl.quit()
+    assert win.destroyed == 1
+    assert ctrl._on_closing() is True
+
+
+def test_system_window_api_endpoint_routes_relative_paths_and_rejects_external_urls(tmp_path):
+    async def scenario():
+        cfg = config(tmp_path)
+        cfg['local_mode'] = True
+        cfg['listen_host'] = '127.0.0.1'
+        app = create_app(cfg, supervisor=FakeSupervisor())
+        events = []
+        app['state'].on_window_action = lambda action, path: (events.append((action, path)) or True)
+        sr, sp = await start(app)
+        url = 'http://127.0.0.1:' + str(sp)
+        try:
+            async with aiohttp.ClientSession() as client:
+                r1 = await client.post(url + '/__suite/api/system/window', json={'action': 'show', 'path': '/?portal=1'})
+                assert r1.status == 200
+                d1 = await r1.json()
+                assert d1['handled'] is True
+                assert events[-1] == ('show', '/?portal=1')
+
+                r2 = await client.post(url + '/__suite/api/system/window', json={'action': 'show', 'path': '/'})
+                assert r2.status == 200
+                assert events[-1] == ('show', '/')
+
+                bad1 = await client.post(url + '/__suite/api/system/window', json={'action': 'show', 'path': 'https://evil.example'})
+                assert bad1.status == 400
+                bad2 = await client.post(url + '/__suite/api/system/window', json={'action': 'show', 'path': '//evil.example'})
+                assert bad2.status == 400
+        finally:
+            await sr.cleanup()
+
+    asyncio.run(scenario())
 
 
 def test_windows_app_single_instance_wakes_portal_window_instead_of_restarting_server(tmp_path, monkeypatch):
-    opened = []
-    monkeypatch.setattr(windows_app, '_probe_running_suite', lambda _cfg, timeout=1.2: (True, {'suite_version': '0.11.1', 'local_mode': True}))
-    monkeypatch.setattr(windows_app, 'open_portal_window', lambda url, data_dir=None, prefer_app_window=True: opened.append((url, Path(data_dir), prefer_app_window)))
+    woke = []
+    monkeypatch.setattr(windows_app, '_ensure_accessible_data_dir', lambda _dir, interactive=True: True)
+    monkeypatch.setattr(windows_app, '_probe_running_suite', lambda _cfg, timeout=1.2: (True, {'suite_version': '0.12.0', 'local_mode': True}))
+    monkeypatch.setattr(windows_app, '_request_window_show', lambda cfg, path='/?portal=1', fallback_browser=True: woke.append((windows_app.base_url(cfg), path, fallback_browser)))
     monkeypatch.setattr(windows_app, 'LocalServerThread', lambda _cfg: (_ for _ in ()).throw(AssertionError('should not start duplicate server')))
 
     rc = windows_app.main(['--data-dir', str(tmp_path), '--port', '19123', '--no-tray', '--no-overlay'])
     assert rc == 0
-    assert opened == [('http://127.0.0.1:19123/?portal=1', tmp_path.resolve(), True)]
+    assert woke == [('http://127.0.0.1:19123', '/?portal=1', True)]
+
+
+def test_overlay_process_manager_command_and_lifecycle(tmp_path, monkeypatch):
+    class FakePopen:
+        def __init__(self, cmd, **kw):
+            self.cmd = cmd
+            self.terminated = False
+            self.killed = False
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self.terminated = True
+            self._rc = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.killed = True
+            self._rc = -9
+
+    spawned = []
+    monkeypatch.setattr(windows_app.subprocess, 'Popen', lambda cmd, **kw: spawned.append(FakePopen(cmd, **kw)) or spawned[-1])
+    mgr = windows_app.OverlayProcessManager({'listen_host': '127.0.0.1', 'listen_port': 18888}, tmp_path, enabled=True)
+    mgr.start()
+    assert len(spawned) == 1
+    assert '--overlay-worker' in spawned[0].cmd and '--parent-pid' in spawned[0].cmd
+    # Calling start() again while alive must not spawn a duplicate overlay.
+    mgr.start()
+    assert len(spawned) == 1
+    mgr.request_close()
+    assert spawned[0].terminated is True
 
 
 def test_launch_antigravity_handles_starting_state_and_opens_portal_on_error(tmp_path, monkeypatch):
@@ -488,15 +602,16 @@ def test_launch_antigravity_handles_starting_state_and_opens_portal_on_error(tmp
     )
     assert windows_app.launch_antigravity_via_suite(cfg) == 'starting'
 
-    # When launch fails while suite is reachable, _run_main should open the portal window before re-raising.
-    opened = []
-    monkeypatch.setattr(windows_app, '_probe_running_suite', lambda _cfg, timeout=1.0: (True, {'suite_version': '0.11.1'}))
+    # When launch fails while suite is reachable, _run_main should wake the portal window before re-raising.
+    woke = []
+    monkeypatch.setattr(windows_app, '_ensure_accessible_data_dir', lambda _dir, interactive=True: True)
+    monkeypatch.setattr(windows_app, '_probe_running_suite', lambda _cfg, timeout=1.0: (True, {'suite_version': '0.12.0'}))
     monkeypatch.setattr(windows_app, 'launch_antigravity_via_suite', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('代理不可用')))
-    monkeypatch.setattr(windows_app, 'open_portal_window', lambda url, data_dir=None, prefer_app_window=True: opened.append(url))
+    monkeypatch.setattr(windows_app, '_request_window_show', lambda cfg, path='/?portal=1', fallback_browser=True: woke.append((windows_app.base_url(cfg), path)))
     monkeypatch.setattr(windows_app, 'show_windows_message', lambda *a, **kw: True)
     rc = windows_app.main(['--data-dir', str(tmp_path), '--launch-antigravity', '--no-tray', '--no-overlay', '--no-browser'])
     assert rc == 1
-    assert opened == ['http://127.0.0.1:18888/?portal=1']
+    assert woke == [('http://127.0.0.1:18888', '/?portal=1')]
 
 
 def test_enforce_managed_launch_skips_when_binary_not_installed(tmp_path, monkeypatch):

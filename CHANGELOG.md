@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.0 — 2026-12-15
+
+- **彻底重构 Windows 控制管理大厅为原生嵌入式 WebView2 单窗口（完全弃用 `msedge.exe --app=` 外部浏览器方案）**：
+  - 通过 `pywebview` 接入 Windows 系统自带 Microsoft Edge WebView2 运行时（[windows_portal_window.py](windows_portal_window.py)），主界面完全运行在 `AntigravitySuite.exe` 自身窗口内：**不再启动 `msedge.exe`，绝不创建新的浏览器用户配置文件，绝不带入浏览器微软账号登录**。
+  - **严格单窗口 + 防连点去抖 + Windows 命名互斥锁**：无论单击、双击托盘图标、重复双击快捷方式，还是从桌面悬浮窗点「打开管理大厅 / 进入」，永远只唤起并聚焦这唯一一个主窗口，彻底杜绝弹出双窗口。
+  - **窗口与悬浮窗生命周期严格绑定主程序**：点击主窗口右上角关闭（×）自动最小化隐藏到系统托盘；托盘右键点击「退出 Antigravity Suite」时，同步销毁 WebView2 主窗口、立即结束托管的悬浮窗子进程（并内置父进程存活看门狗防止孤儿悬浮窗）并停止后台服务，桌面不留任何残余窗口。
+- **扩展 Windows 权限自检与全目录一键修复（彻底根治普通权限启动报 `WinError 5`）**：
+  - 将目录权限检查与 `--repair-permissions` 修复范围扩展覆盖全部用户态运行目录（`%APPDATA%\AntigravitySuite`、`%USERPROFILE%\.cache\antigravity-suite` 及内部关键文件如 `native-control.json`、`config.json`），一次性解除旧版 `v0.11.0` 管理员模式遗留的所有 ACL 锁定；安装程序升级时自动修复，运行期亦支持一键 UAC 解锁，之后完全免管理员权限运行。
+- **新增后端窗口控制回环接口** `POST /__suite/api/system/window`（严格校验仅接受站内相对路径）及冻结可执行文件 `--check-webview` 云端冒烟验证。
+
 ## 0.11.2 — 2026-12-15
 
 - **统一 Linux 与 Windows 本地版账号卡片及悬浮窗按钮格式**：

@@ -10,7 +10,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import webbrowser
 from pathlib import Path
 
 from aiohttp import web
@@ -19,17 +18,20 @@ from config import SUITE_DIR, load_config, resolve_data_dir, save_config
 from platform_support.fs import ensure_private_dir
 from platform_support.win32 import (
     IS_WINDOWS,
-    check_dir_accessible,
+    acquire_single_instance_mutex,
     elevate_repair_permissions,
+    find_inaccessible_suite_dirs,
     get_windows_autostart,
     is_windows_admin,
-    open_portal_window,
-    repair_windows_dir_permissions,
+    open_in_default_browser,
+    release_single_instance_mutex,
+    repair_all_suite_permissions,
     set_windows_autostart,
     show_windows_message,
 )
 from platform_support.win_shortcuts import restore_shortcuts, shortcut_status, takeover_shortcuts
 from server import create_app
+from windows_portal_window import PortalWindowController, verify_webview_bundle, webview_available
 
 
 def base_url(cfg):
@@ -94,6 +96,97 @@ def _probe_running_suite(cfg, timeout=1.2):
     except Exception:
         pass
     return False, None
+
+
+def _request_window_show(cfg, path='/?portal=1', fallback_browser=True):
+    """Ask the running Antigravity Suite instance to show & focus its single native window."""
+    try:
+        status_code, res = _api_request(
+            base_url(cfg) + '/__suite/api/system/window',
+            method='POST',
+            payload={'action': 'show', 'path': path},
+            timeout=2.0,
+        )
+        if status_code == 200 and isinstance(res, dict) and res.get('handled'):
+            return 'native_window'
+    except Exception:
+        pass
+    if fallback_browser:
+        return open_in_default_browser(base_url(cfg) + (path or '/?portal=1'))
+    return 'none'
+
+
+class OverlayProcessManager:
+    """Runs FloatingOverlay in a managed child process tied strictly to the main app lifecycle."""
+
+    def __init__(self, cfg, data_dir, enabled=True):
+        self.cfg = cfg
+        self.data_dir = Path(data_dir).expanduser().resolve()
+        self._enabled = bool(enabled)
+        self._lock = threading.RLock()
+        self._proc = None
+
+    def _build_command(self):
+        python_exe = Path(sys.executable)
+        if getattr(sys, 'frozen', False):
+            cmd = [str(python_exe.resolve())]
+        else:
+            pythonw = python_exe.with_name('pythonw.exe')
+            launcher = str(pythonw if pythonw.is_file() else python_exe)
+            cmd = [launcher, str((SUITE_DIR / 'windows_app.py').resolve())]
+        cmd.extend([
+            '--overlay-worker',
+            '--port', str(int(self.cfg.get('listen_port', 18888))),
+            '--data-dir', str(self.data_dir),
+            '--parent-pid', str(os.getpid()),
+        ])
+        if self.cfg.get('listen_host'):
+            cmd.extend(['--host', str(self.cfg['listen_host'])])
+        return cmd
+
+    def is_enabled(self):
+        with self._lock:
+            return self._enabled
+
+    def start(self):
+        with self._lock:
+            if not self._enabled:
+                return
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            try:
+                self._proc = subprocess.Popen(self._build_command(), cwd=str(SUITE_DIR))
+            except Exception as exc:
+                logging.warning('启动悬浮窗子进程失败：%s', exc)
+                self._proc = None
+
+    def stop(self):
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+    def set_enabled(self, enabled):
+        with self._lock:
+            self._enabled = bool(enabled)
+        if self._enabled:
+            self.start()
+        else:
+            self.stop()
+
+    def request_close(self):
+        self.stop()
 
 
 def launch_antigravity_via_suite(cfg, data_dir=None, port=None, wait_timeout=12.0):
@@ -212,7 +305,7 @@ def _create_tray_image():
     return image
 
 
-def build_tray_icon(server_thread, cfg, overlay=None, on_quit=None):
+def build_tray_icon(server_thread, cfg, overlay=None, portal_window=None, on_quit=None):
     import pystray
     from pystray import Menu, MenuItem
 
@@ -353,9 +446,17 @@ def build_tray_icon(server_thread, cfg, overlay=None, on_quit=None):
         except Exception as exc:
             logging.warning('切换开机自启动失败：%s', exc)
 
+    def open_main_window(_icon, _item):
+        if portal_window is not None:
+            portal_window.show('/?portal=1')
+        else:
+            open_in_default_browser(url)
+
     def on_exit(icon, _item):
         if overlay:
             overlay.request_close()
+        if portal_window:
+            portal_window.quit()
         if callable(on_quit):
             on_quit()
         icon.stop()
@@ -363,8 +464,8 @@ def build_tray_icon(server_thread, cfg, overlay=None, on_quit=None):
     menu = Menu(
         MenuItem(active_label, None, enabled=False),
         Menu.SEPARATOR,
-        MenuItem('打开控制管理大厅', lambda _i, _it: open_portal_window(url, cfg.get('data_dir')), default=True),
-        MenuItem('在默认浏览器中打开', lambda _i, _it: webbrowser.open(url)),
+        MenuItem('打开控制管理大厅', open_main_window, default=True),
+        MenuItem('在默认浏览器中打开', lambda _i, _it: open_in_default_browser(url)),
         MenuItem('快速切换账号', Menu(lambda: profile_items())),
         MenuItem(engine_action_label, toggle_engine),
         Menu.SEPARATOR,
@@ -416,22 +517,28 @@ def _configure_logging(data_dir):
 
 
 def _is_interactive_windows(args):
+    if getattr(args, 'overlay_worker', False) or getattr(args, 'check_webview', False):
+        return False
     return IS_WINDOWS and not (args.no_tray and args.no_overlay and args.no_browser)
 
 
 def _ensure_accessible_data_dir(target_data_dir, interactive=True):
-    """Detect and offer one-click self-repair if target_data_dir was locked by legacy v0.11.0 admin ACL."""
-    if not IS_WINDOWS or check_dir_accessible(target_data_dir):
+    """Detect and offer one-click self-repair if any Suite user directory is locked by admin ACLs."""
+    if not IS_WINDOWS:
+        return True
+    locked = find_inaccessible_suite_dirs(target_data_dir)
+    if not locked:
         return True
     if is_windows_admin():
-        return repair_windows_dir_permissions(target_data_dir)
+        return repair_all_suite_permissions(target_data_dir)
     if not interactive:
         return False
+    locked_lines = '\n'.join(str(p) for p in locked)
     accepted = show_windows_message(
         'Antigravity Suite 权限修复',
-        f'检测到本地数据目录权限被管理员锁定：\n{target_data_dir}\n\n'
-        '这通常由旧版安装程序以管理员身份首次启动导致。\n'
-        '是否立即一键修复目录权限并正常启动？（只需在系统弹窗点一次“是”，之后不再需要管理员权限）',
+        f'检测到以下本机用户目录权限被管理员锁定：\n{locked_lines}\n\n'
+        '这通常由旧版安装程序以管理员身份运行导致。\n'
+        '是否立即一键修复这些目录的权限并正常启动？（只需在系统弹窗点一次“是”，之后不再需要管理员权限）',
         kind='warning',
         yes_no=True,
     )
@@ -440,11 +547,11 @@ def _ensure_accessible_data_dir(target_data_dir, interactive=True):
     script = SUITE_DIR / 'windows_app.py'
     repaired = elevate_repair_permissions(target_data_dir, script_path=script)
     if not repaired:
+        cmds = '\n'.join(f'icacls "{p}" /reset /T /C /Q' for p in locked)
         show_windows_message(
             'Antigravity Suite 权限修复未完成',
-            f'未能自动解除数据目录权限锁定：\n{target_data_dir}\n\n'
-            '请以管理员身份运行以下命令后重试：\n'
-            f'icacls "{target_data_dir}" /reset /T /C /Q',
+            f'未能自动解除目录权限锁定：\n{locked_lines}\n\n'
+            f'请以管理员身份运行以下命令后重试：\n{cmds}',
             kind='error',
         )
     return repaired
@@ -458,24 +565,34 @@ def main(argv=None):
     parser.add_argument('--data-dir', type=Path, default=None, help='本地私有数据目录')
     parser.add_argument('--no-tray', action='store_true', help='禁用系统托盘，仅在终端运行')
     parser.add_argument('--no-overlay', action='store_true', help='禁用桌面原生悬浮窗')
-    parser.add_argument('--no-browser', action='store_true', help='启动时不自动打开控制管理大厅窗口')
-    parser.add_argument('--browser-tab', action='store_true', help='在默认浏览器标签页中打开，而非独立应用窗口')
+    parser.add_argument('--no-browser', action='store_true', help='启动时不自动显示控制管理大厅窗口')
+    parser.add_argument('--no-window', action='store_true', help='禁用内置原生桌面窗口，改用默认浏览器模式')
+    parser.add_argument('--browser-tab', action='store_true', help='在默认浏览器中打开控制管理大厅')
     parser.add_argument('--require-login', action='store_true', help='强制启用管理员密码登录（关闭本地免登录）')
     parser.add_argument('--launch-antigravity', action='store_true', help='确保本套件先运行，再通过本套件启动或激活 Antigravity')
     parser.add_argument('--takeover-shortcuts', action='store_true', help='接管当前用户桌面与开始菜单的 Antigravity 快捷方式（可还原）')
     parser.add_argument('--restore-shortcuts', action='store_true', help='恢复已接管的桌面与开始菜单快捷方式为官方默认')
     parser.add_argument('--install-autostart', action='store_true', help='写入当前用户 Windows 开机自启项并退出')
     parser.add_argument('--uninstall-autostart', action='store_true', help='移除当前用户 Windows 开机自启项并退出')
-    parser.add_argument('--repair-permissions', action='store_true', help='修复本地数据目录的 Windows NTFS 访问权限并退出')
+    parser.add_argument('--repair-permissions', action='store_true', help='修复所有本机用户数据/缓存目录的 Windows NTFS 访问权限并退出')
     parser.add_argument('--owner', default=None, help='配合 --repair-permissions 指定授权的 Windows 账户（DOMAIN\\User）')
+    parser.add_argument('--user-home', type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--overlay-worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--parent-pid', type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--check-webview', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+
+    if args.check_webview:
+        info = verify_webview_bundle()
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
 
     if args.data_dir:
         os.environ['ANTIGRAVITY_SUITE_DATA'] = str(args.data_dir.expanduser().resolve())
     target_data_dir = resolve_data_dir(args.data_dir)
 
     if args.repair_permissions:
-        ok = repair_windows_dir_permissions(target_data_dir, owner=args.owner)
+        ok = repair_all_suite_permissions(target_data_dir, owner=args.owner, home=args.user_home)
         return 0 if ok else 1
 
     interactive = _is_interactive_windows(args)
@@ -541,7 +658,18 @@ def _run_main(args, target_data_dir):
     if changed:
         save_config(cfg, target_data_dir)
 
-    prefer_app = not getattr(args, 'browser_tab', False)
+    if args.overlay_worker:
+        from windows_overlay import FloatingOverlay
+        overlay = FloatingOverlay(
+            None,
+            cfg,
+            portal_url(cfg),
+            api_base_url=base_url(cfg),
+            parent_pid=args.parent_pid,
+        )
+        overlay.run()
+        return 0
+
     if args.takeover_shortcuts:
         res = takeover_shortcuts(cfg['data_dir'], SUITE_DIR, cfg.get('antigravity_bin'), port=args.port, custom_data_dir=args.data_dir)
         print(f"已接管 {res['count']} 个快捷方式：" + ', '.join(res['paths']))
@@ -557,63 +685,123 @@ def _run_main(args, target_data_dir):
             return 0
         except Exception:
             if _probe_running_suite(cfg, timeout=1.0)[0]:
-                open_portal_window(portal_url(cfg), target_data_dir, prefer_app_window=prefer_app)
+                _request_window_show(cfg, path='/?portal=1', fallback_browser=not args.browser_tab)
             raise
 
     url = portal_url(cfg)
     already_running, _ = _probe_running_suite(cfg, timeout=1.2)
     if already_running:
-        logging.info('检测到 Antigravity Suite 已在后台运行，直接打开控制管理大厅：%s', url)
+        logging.info('检测到 Antigravity Suite 已在后台运行，正在唤起控制管理大厅窗口：%s', url)
         if not args.no_browser:
-            open_portal_window(url, target_data_dir, prefer_app_window=prefer_app)
+            if args.browser_tab:
+                open_in_default_browser(url)
+            else:
+                _request_window_show(cfg, path='/?portal=1', fallback_browser=True)
         return 0
 
-    server_thread = LocalServerThread(cfg)
-    server_thread.start()
-    logging.info('Antigravity Suite 本地控制中心已启动：%s（local_mode=%s）', url, cfg.get('local_mode'))
-
-    overlay = None
-    if not args.no_overlay:
-        try:
-            from windows_overlay import FloatingOverlay
-            overlay = FloatingOverlay(server_thread, cfg, url)
-        except Exception as exc:
-            logging.warning('无法初始化桌面悬浮窗，已继续运行托盘/应用窗口模式：%s', exc)
-
-    tray = None
-    if not args.no_tray:
-        try:
-            tray = build_tray_icon(server_thread, cfg, overlay=overlay)
-        except ImportError:
-            logging.warning('未安装 pystray 或 Pillow，已回退为无托盘模式（安装：pip install -r requirements-windows.txt）')
-
-    try:
-        if overlay is not None:
-            if tray is not None:
-                tray.run_detached()
-            if not args.no_browser:
-                open_portal_window(url, target_data_dir, prefer_app_window=prefer_app)
-            overlay.run()
-        elif tray is not None:
-            def _setup(icon):
-                icon.visible = True
+    mutex_name = f"Local\\AntigravitySuite_Port_{int(cfg.get('listen_port', 18888))}"
+    acquired, mutex_handle = acquire_single_instance_mutex(mutex_name)
+    if not acquired:
+        logging.info('检测到另一个 Antigravity Suite 实例正在启动，等待其就绪后唤起窗口')
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if _probe_running_suite(cfg, timeout=0.8)[0]:
                 if not args.no_browser:
-                    open_portal_window(url, target_data_dir, prefer_app_window=prefer_app)
-            tray.run(setup=_setup)
+                    if args.browser_tab:
+                        open_in_default_browser(url)
+                    else:
+                        _request_window_show(cfg, path='/?portal=1', fallback_browser=True)
+                return 0
+            time.sleep(0.25)
+        return 0
+
+    headless = bool(args.no_tray and args.no_overlay and args.no_browser)
+    use_native_window = bool(
+        IS_WINDOWS
+        and not headless
+        and not args.no_window
+        and not args.browser_tab
+        and webview_available()
+    )
+
+    server_thread = LocalServerThread(cfg)
+    overlay = None
+    portal_window = None
+    tray = None
+    try:
+        server_thread.start()
+        logging.info(
+            'Antigravity Suite 本地控制中心已启动：%s（local_mode=%s, native_window=%s）',
+            url, cfg.get('local_mode'), use_native_window,
+        )
+
+        if use_native_window:
+            portal_window = PortalWindowController(base_url(cfg), target_data_dir, start_hidden=args.no_browser)
+            if server_thread.state:
+                server_thread.state.on_window_action = portal_window.handle_action
+            if not args.no_overlay:
+                overlay = OverlayProcessManager(cfg, target_data_dir, enabled=bool(cfg.get('overlay_enabled', True)))
+                overlay.start()
+            if not args.no_tray:
+                try:
+                    tray = build_tray_icon(server_thread, cfg, overlay=overlay, portal_window=portal_window)
+                    tray.run_detached()
+                except ImportError:
+                    logging.warning('未安装 pystray 或 Pillow，已回退为无托盘模式')
+            portal_window.run()
         else:
-            if not args.no_browser:
-                open_portal_window(url, target_data_dir, prefer_app_window=prefer_app)
-            while server_thread._thread and server_thread._thread.is_alive():
-                server_thread._thread.join(timeout=0.5)
+            if not args.no_overlay:
+                try:
+                    from windows_overlay import FloatingOverlay
+                    overlay = FloatingOverlay(server_thread, cfg, url)
+                except Exception as exc:
+                    logging.warning('无法初始化桌面悬浮窗，已继续运行托盘/浏览器模式：%s', exc)
+            if not args.no_tray:
+                try:
+                    tray = build_tray_icon(server_thread, cfg, overlay=overlay)
+                except ImportError:
+                    logging.warning('未安装 pystray 或 Pillow，已回退为无托盘模式（安装：pip install -r requirements-windows.txt）')
+
+            if overlay is not None:
+                if tray is not None:
+                    tray.run_detached()
+                if not args.no_browser:
+                    open_in_default_browser(url)
+                overlay.run()
+            elif tray is not None:
+                def _setup(icon):
+                    icon.visible = True
+                    if not args.no_browser:
+                        open_in_default_browser(url)
+                tray.run(setup=_setup)
+            else:
+                if not args.no_browser:
+                    open_in_default_browser(url)
+                while server_thread._thread and server_thread._thread.is_alive():
+                    server_thread._thread.join(timeout=0.5)
     except KeyboardInterrupt:
         logging.info('正在优雅停止 Antigravity Suite...')
     finally:
+        if overlay is not None:
+            try:
+                overlay.request_close()
+            except Exception:
+                pass
+        if portal_window is not None:
+            try:
+                portal_window.quit()
+            except Exception:
+                pass
         if tray is not None:
             try:
                 tray.stop()
             except Exception:
                 pass
         server_thread.stop()
+        release_single_instance_mutex(mutex_handle)
+    if use_native_window:
+        logging.shutdown()
+        os._exit(0)
     return 0
 
 
