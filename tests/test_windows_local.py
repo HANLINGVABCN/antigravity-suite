@@ -545,6 +545,7 @@ def test_system_window_api_endpoint_routes_relative_paths_and_rejects_external_u
 
 def test_windows_app_single_instance_wakes_portal_window_instead_of_restarting_server(tmp_path, monkeypatch):
     woke = []
+    monkeypatch.setattr(windows_app, '_ensure_accessible_data_dir', lambda _dir, interactive=True: True)
     monkeypatch.setattr(windows_app, '_probe_running_suite', lambda _cfg, timeout=1.2: (True, {'suite_version': '0.12.0', 'local_mode': True}))
     monkeypatch.setattr(windows_app, '_request_window_show', lambda cfg, path='/?portal=1', fallback_browser=True: woke.append((windows_app.base_url(cfg), path, fallback_browser)))
     monkeypatch.setattr(windows_app, 'LocalServerThread', lambda _cfg: (_ for _ in ()).throw(AssertionError('should not start duplicate server')))
@@ -603,6 +604,7 @@ def test_launch_antigravity_handles_starting_state_and_opens_portal_on_error(tmp
 
     # When launch fails while suite is reachable, _run_main should wake the portal window before re-raising.
     woke = []
+    monkeypatch.setattr(windows_app, '_ensure_accessible_data_dir', lambda _dir, interactive=True: True)
     monkeypatch.setattr(windows_app, '_probe_running_suite', lambda _cfg, timeout=1.0: (True, {'suite_version': '0.12.0'}))
     monkeypatch.setattr(windows_app, 'launch_antigravity_via_suite', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('代理不可用')))
     monkeypatch.setattr(windows_app, '_request_window_show', lambda cfg, path='/?portal=1', fallback_browser=True: woke.append((windows_app.base_url(cfg), path)))
