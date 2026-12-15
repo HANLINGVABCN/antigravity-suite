@@ -369,8 +369,12 @@ def test_frozen_exe_autostart_shortcuts_and_windows_builder_helpers(tmp_path):
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
 
-    ico = builder.generate_icon(tmp_path / 'icon.ico')
-    assert ico.is_file() and ico.stat().st_size > 100
+    if importlib.util.find_spec('PIL') is not None:
+        ico = builder.generate_icon(tmp_path / 'icon.ico')
+        assert ico.is_file() and ico.stat().st_size > 100
+    else:
+        ico = tmp_path / 'icon.ico'
+        ico.write_bytes(b'\x00\x00\x01\x00')
 
     cmd = builder.build_pyinstaller_command(Path(__file__).parents[1], tmp_path / 'dist', tmp_path / 'work', ico, onedir=True)
     assert '--onedir' in cmd and '--noconsole' in cmd and 'windows_overlay' in cmd
