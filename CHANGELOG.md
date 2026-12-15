@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.1 — 2026-12-15
+
+- **Windows 本地版「更新项目」正式支持真正的一键自动更新**（[suite_updater.py](suite_updater.py)、[windows_app.py](windows_app.py)、[AntigravitySuite.iss](packaging/windows/AntigravitySuite.iss)、[update.js](static/update.js)）：
+  - **安装版**：在控制大厅点击「更新项目 → 一键下载并更新」后，自动从 GitHub Releases 下载新版 `AntigravitySuite-vX.Y.Z-win64-setup.exe` 与 `.sha256`（优先直连/系统代理，失败时自动尝试当前账号绑定代理），强校验 SHA-256，随后以 `/VERYSILENT /RELAUNCH` 静默覆盖安装并自动重启新版本，完全保留所有账号、代理、设置与聊天记录。
+  - **绿色便携版**：自动下载并校验 `AntigravitySuite-vX.Y.Z-win64-portable.zip`，安全解压校验后自动替换程序目录并重启。
+  - 修复 `AntigravitySuite.iss` 覆盖安装 `taskkill` 参数（移除 `/T` 避免误杀由旧版本拉起的自更新安装程序），并新增 `/RELAUNCH` 静默升级后自动重启开关。
+  - 新版本启动时自动识别已达标更新任务，将状态置为成功并清理临时安装包。
+
 ## 0.13.0 — 2026-12-15
 
 - **新增多账号实时额度查看与极少 Token 预热刷新周期功能**（[quota_service.py](quota_service.py)，Linux 与 Windows 本地版统一支持）：

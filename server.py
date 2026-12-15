@@ -81,6 +81,7 @@ class SuiteState:
         self._last_enforce_at=0
         self.on_notify=None
         self.on_window_action=None
+        self.on_app_exit=None
         self.pending_imports={}
         self.auth_lock=asyncio.Lock();self.pending_mfa={};self.security_attempts={}
         self.password_semaphore=asyncio.Semaphore(2);self.detection_lock=asyncio.Lock()

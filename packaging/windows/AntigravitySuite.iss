@@ -1,6 +1,6 @@
 ; Antigravity Suite Windows Installer (Inno Setup 6, per-user non-UAC)
 #ifndef AppVersion
-  #define AppVersion "0.13.0"
+  #define AppVersion "0.13.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\AntigravitySuite"
@@ -56,19 +56,33 @@ Filename: "{app}\AntigravitySuite.exe"; Parameters: "--repair-permissions"; Flag
 Filename: "{app}\AntigravitySuite.exe"; Parameters: "--install-autostart"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: autostart
 Filename: "{app}\AntigravitySuite.exe"; Parameters: "--takeover-shortcuts"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: takeover
 Filename: "{app}\AntigravitySuite.exe"; Description: "启动 Antigravity Suite 本地控制中心"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\AntigravitySuite.exe"; Flags: nowait runasoriginaluser; Check: HasAutoUpdateRelaunch
 
 [UninstallRun]
 Filename: "{app}\AntigravitySuite.exe"; Parameters: "--restore-shortcuts"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreAntigravityShortcuts"
 Filename: "{app}\AntigravitySuite.exe"; Parameters: "--uninstall-autostart"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAntigravityAutostart"
 
 [Code]
+function HasAutoUpdateRelaunch: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/RELAUNCH') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
   Result := '';
-  // Cleanly stop any running tray/overlay AntigravitySuite.exe before updating files
-  // so upgrades do not stall on Restart Manager ("unable to automatically close").
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM AntigravitySuite.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Stop any running AntigravitySuite.exe (main + overlay) without /T so an installer spawned by
+  // in-app auto-update is never terminated.
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM AntigravitySuite.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
 end;

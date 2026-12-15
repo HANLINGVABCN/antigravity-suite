@@ -19,7 +19,7 @@ function renderSuiteUpdate(data) {
     document.getElementById('suite-check-update').disabled = suiteUpdateBusy;
     const button = document.getElementById('suite-start-update');
     button.disabled = suiteUpdateBusy || !data.supported || !data.update_available;
-    button.textContent = suiteUpdateBusy ? '更新中…' : '自动更新';
+    button.textContent = suiteUpdateBusy ? '更新中…' : (data.update_mode === 'installer' || data.update_mode === 'portable') ? '一键下载并更新' : '自动更新';
     document.getElementById('btn-suite-update').textContent = suiteUpdateBusy ? '项目更新中…' : '更新项目';
     if (suiteUpdateBusy && !suiteUpdateTimer) suiteUpdateTimer = setInterval(pollSuiteUpdate, 1500);
     if (!suiteUpdateBusy && suiteUpdateTimer) { clearInterval(suiteUpdateTimer); suiteUpdateTimer = null; }
