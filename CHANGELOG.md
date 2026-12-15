@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0 — 2026-12-15
+
+- 新增 **Windows 本地桌面版**（`windows_app.py`、`windows_overlay.py`、`platform_support/`）：原生系统托盘、桌面无边框原生悬浮切号胶囊（不修改 `app.asar`）、可逆的桌面/开始菜单官方快捷方式接管（`--takeover-shortcuts` / `--restore-shortcuts`）、防直连裸奔后台守护（`enforce_managed_launch`）、本机 TUN 网卡感知与回环免登录模式（`local_mode`，带 DNS Rebinding 防护）。
+- 新增 **Windows x64 独立打包与云端发布**（`tools/build_windows_package.py`、`packaging/windows/AntigravitySuite.iss`）：GitHub Actions 自动构建并通过实机冒烟自检产出 `AntigravitySuite-v0.11.0-win64-setup.exe`（标准安装包，免管理员权限、卸载自动还原快捷方式）和 `AntigravitySuite-v0.11.0-win64-portable.zip`（免安装绿色压缩包）及对应 `.sha256` 校验文件。
+- 优化控制管理大厅账号卡片运行状态区分：本地桌面版运行中显示禁用的「运行中」，已选中但已停止显示「启动」与 `● 已选中 · 已停止` 标签，未选中显示「切换并启动」，Linux 网页模式继续保留「进入」。
+- 全面安全加固与隐患修复：防 symlink 越权与 root 受信任路径校验、`X-Forwarded-For` 可信代理守卫、OAuth/Cookie/会话吊销强化、带密码代理检测不再经命令行明文传参、跨平台 UTF-8/英文 Windows（`cp1252`）与独立 `.exe` `--data-dir` 兼容，以及 Python 3.9–3.14 全版本依赖升级兼容。
+
 ## 0.10.6 — 2026-12-13
 
 - 适配 Antigravity v2.40.0+ 本地 Web Hub 入口协议由 `https://` 切换为 `http://` 的变更：`process_supervisor.py` 端口识别同时支持匹配 `http://` 与 `https://` 日志地址并自动记录 `active_scheme`，同时过滤 `Host bridge` 行防止误抓桥接端口；进程停止、退出或未就绪时自动重置协议状态。
