@@ -728,8 +728,28 @@ def _run_main(args, target_data_dir):
     overlay = None
     portal_window = None
     tray = None
+
+    def _request_app_exit():
+        if overlay is not None:
+            try:
+                overlay.request_close()
+            except Exception:
+                pass
+        if portal_window is not None:
+            try:
+                portal_window.quit()
+            except Exception:
+                pass
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+
     try:
         server_thread.start()
+        if server_thread.state:
+            server_thread.state.on_app_exit = _request_app_exit
         logging.info(
             'Antigravity Suite 本地控制中心已启动：%s（local_mode=%s, native_window=%s）',
             url, cfg.get('local_mode'), use_native_window,

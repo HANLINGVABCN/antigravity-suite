@@ -51,8 +51,9 @@ def atomic(path,value):
 
 
 def progress(plan,phase,message,**fields):
+    worker_pid=fields.pop('worker_pid',os.getpid())
     state=dict(job_id=plan['job_id'],phase=phase,message=message,target_version=plan['version'],
-               started_at=plan['started_at'],updated_at=time.time(),worker_pid=os.getpid(),**fields)
+               started_at=plan['started_at'],updated_at=time.time(),worker_pid=worker_pid,**fields)
     atomic(plan['state_file'],state)
 
 

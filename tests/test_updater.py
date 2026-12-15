@@ -263,3 +263,152 @@ def test_updater_records_running_profile_for_resume_and_skips_when_stopped(tmp_p
         plan2=json.loads(Path(launched[1][3]).read_text(encoding='utf-8'))
         assert plan2['resume_profile_id'] is None
     asyncio.run(scenario())
+
+
+def _windows_release(pkg_path, version='99.0.0', mode='installer'):
+    tag = 'v' + version
+    name = f'AntigravitySuite-{tag}-win64-setup.exe' if mode == 'installer' else f'AntigravitySuite-{tag}-win64-portable.zip'
+    digest = hashlib.sha256(pkg_path.read_bytes()).hexdigest()
+    checksum = digest + '  ' + name + '\n'
+    return dict(
+        tag_name=tag,
+        html_url='https://github.com/' + REPOSITORY + '/releases/tag/' + tag,
+        draft=False,
+        prerelease=False,
+        body='Windows 自动更新说明',
+        assets=[
+            dict(
+                name=name,
+                size=pkg_path.stat().st_size,
+                state='uploaded',
+                digest='sha256:' + digest,
+                browser_download_url='https://github.com/' + REPOSITORY + '/releases/download/' + tag + '/' + name,
+            ),
+            dict(
+                name=name + '.sha256',
+                size=len(checksum),
+                state='uploaded',
+                browser_download_url='https://github.com/' + REPOSITORY + '/releases/download/' + tag + '/' + name + '.sha256',
+            ),
+        ],
+    ), checksum
+
+
+def test_windows_installer_auto_update_verifies_sha256_and_launches_relaunch_installer(tmp_path, monkeypatch):
+    import suite_updater
+    from types import SimpleNamespace
+
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        state = app['state']
+        updater = state.updater
+        updater.controller = None
+        updater.windows_mode = 'installer'
+        assert updater.status()['supported'] is True
+        assert updater.status()['update_mode'] == 'installer'
+
+        fake_exe = tmp_path / 'fake-setup.exe'
+        fake_exe.write_bytes(b'MZ' + b'0' * 128)
+        meta, checksum = _windows_release(fake_exe, '99.0.0', mode='installer')
+
+        async def download(url, dest, limit, expected_size=None):
+            if '/releases/latest' in url:
+                Path(dest).write_text(json.dumps(meta), encoding='utf-8')
+            elif url.endswith('.sha256'):
+                Path(dest).write_text(checksum, encoding='utf-8')
+            else:
+                shutil.copy2(fake_exe, dest)
+
+        launched = []
+        exited = []
+        updater._download = download
+        monkeypatch.setattr(suite_updater, '_launch_windows_detached', lambda cmd, cwd=None: launched.append((cmd, cwd)) or SimpleNamespace(pid=43210))
+        state.on_app_exit = lambda: exited.append(True)
+
+        await updater.start()
+        await updater.task
+
+        assert len(launched) == 1
+        cmd, _ = launched[0]
+        assert cmd[0].endswith('AntigravitySuite-v99.0.0-win64-setup.exe')
+        assert '/VERYSILENT' in cmd and '/RELAUNCH' in cmd and '/NORESTART' in cmd
+        assert any(arg.startswith('/DIR=') for arg in cmd)
+        assert exited == [True]
+        st = updater.job_status()
+        assert st['phase'] == 'restarting' and st['worker_pid'] == 43210
+
+    asyncio.run(scenario())
+
+
+def test_windows_auto_update_rejects_bad_sha256_and_releases_lock(tmp_path, monkeypatch):
+    import suite_updater
+
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        state = app['state']
+        updater = state.updater
+        updater.controller = None
+        updater.windows_mode = 'installer'
+
+        fake_exe = tmp_path / 'fake-setup.exe'
+        fake_exe.write_bytes(b'MZ' + b'1' * 64)
+        meta, _ = _windows_release(fake_exe, '99.0.0', mode='installer')
+
+        async def download(url, dest, limit, expected_size=None):
+            if '/releases/latest' in url:
+                Path(dest).write_text(json.dumps(meta), encoding='utf-8')
+            elif url.endswith('.sha256'):
+                Path(dest).write_text('0' * 64 + '  ' + meta['assets'][0]['name'] + '\n', encoding='utf-8')
+            else:
+                shutil.copy2(fake_exe, dest)
+
+        updater._download = download
+        monkeypatch.setattr(suite_updater, '_launch_windows_detached', lambda *a, **kw: pytest.fail('bad checksum must not launch installer'))
+        state.on_app_exit = lambda: pytest.fail('bad checksum must not exit app')
+
+        await updater.start()
+        await updater.task
+        assert updater.job_status()['phase'] == 'error'
+        assert not (updater.root / 'update.lock').exists()
+
+    asyncio.run(scenario())
+
+
+def test_windows_updater_marks_success_and_cleans_job_on_restart_with_new_version(tmp_path):
+    from suite_updater import SuiteUpdater
+
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        state = app['state']
+        root = state.data / 'updates'
+        job_dir = root / 'winjob123'
+        job_dir.mkdir(parents=True)
+        (job_dir / 'setup.exe').write_bytes(b'MZ')
+        (root / 'update.lock').write_text('winjob123', encoding='utf-8')
+        current_ver = state.updater.current_version()
+        atomic_json(root / 'status.json', dict(job_id='winjob123', phase='restarting', target_version=current_ver, worker_pid=999999))
+
+        reloaded = SuiteUpdater(state)
+        assert reloaded.job_status()['phase'] == 'success'
+        assert not (root / 'update.lock').exists()
+        assert not job_dir.exists()
+
+    asyncio.run(scenario())
+
+
+def test_windows_portable_zip_extraction_validates_paths(tmp_path):
+    from suite_updater import _extract_portable_zip
+
+    good = tmp_path / 'good.zip'
+    with zipfile.ZipFile(good, 'w') as zf:
+        zf.writestr('AntigravitySuite/AntigravitySuite.exe', b'MZ')
+        zf.writestr('AntigravitySuite/VERSION', b'0.13.1')
+    out = _extract_portable_zip(good, tmp_path / 'out-good')
+    assert (out / 'AntigravitySuite.exe').is_file()
+
+    bad = tmp_path / 'bad.zip'
+    with zipfile.ZipFile(bad, 'w') as zf:
+        zf.writestr('AntigravitySuite/../escape.exe', b'bad')
+    with pytest.raises(ValueError):
+        _extract_portable_zip(bad, tmp_path / 'out-bad')
+

@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import time
 import zipfile
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from config import RESOURCE_DIR, SUITE_DIR, atomic_json
 from platform_support.fs import ensure_private_dir
+from platform_support.win32 import is_pid_running
 from service_control import detect_controller, launch_worker
 
 
@@ -74,15 +76,81 @@ def extract_release(archive,source,version):
     return files
 
 
-def release_asset(release,name):
+def release_asset(release,name,max_size=32*1024*1024):
     tag=release['tag_name']
     asset=next((a for a in release.get('assets',[]) if a.get('name')==name and a.get('state','uploaded')=='uploaded'),None)
-    if not asset:raise ValueError('此版本缺少可校验的官方源码更新包')
+    if not asset:raise ValueError('此版本缺少可校验的官方更新附件：'+name)
     url=asset.get('browser_download_url','')
     expected='https://github.com/'+REPOSITORY+'/releases/download/'+tag+'/'+name
-    if url!=expected or not isinstance(asset.get('size'),int) or not 0<asset['size']<=32*1024*1024:
+    if url!=expected or not isinstance(asset.get('size'),int) or not 0<asset['size']<=max_size:
         raise ValueError('发布附件来源或大小无效')
     return asset
+
+
+def detect_windows_update_mode():
+    """Return 'installer', 'portable', or None when running on Windows."""
+    if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
+        return None
+    exe_dir = Path(sys.executable).resolve().parent
+    if (exe_dir / 'unins000.exe').is_file():
+        return 'installer'
+    return 'portable'
+
+
+def _windows_asset_name(tag, mode):
+    if mode == 'installer':
+        return f'AntigravitySuite-{tag}-win64-setup.exe'
+    return f'AntigravitySuite-{tag}-win64-portable.zip'
+
+
+def _launch_windows_detached(cmd, cwd=None):
+    flags = (
+        getattr(subprocess, 'DETACHED_PROCESS', 0)
+        | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+        | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    )
+    return subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=flags,
+    )
+
+
+def _extract_portable_zip(archive, dest):
+    dest = Path(dest)
+    ensure_private_dir(dest, mode=0o700)
+    total = 0
+    with zipfile.ZipFile(archive) as bundle:
+        if len(bundle.infolist()) > 10000:
+            raise ValueError('便携更新包文件数量超出限制')
+        for item in bundle.infolist():
+            if item.is_dir():
+                continue
+            parts = PurePosixPath(item.filename).parts
+            if not parts or item.filename.startswith('/') or '\\' in item.filename or any(p in ('', '.', '..') for p in parts):
+                raise ValueError('便携更新包包含不安全路径')
+            if parts[0] != 'AntigravitySuite':
+                raise ValueError('不是本项目的 Windows 便携更新包')
+            if item.external_attr >> 16 & 0o170000 == 0o120000:
+                raise ValueError('便携更新包不能包含符号链接')
+            target = dest.joinpath(*parts[1:])
+            ensure_private_dir(target.parent, mode=0o700)
+            with bundle.open(item, 'r') as src, target.open('wb') as out:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 512 * 1024 * 1024:
+                        raise ValueError('便携更新包解压体积超过限制')
+                    out.write(chunk)
+    if not (dest / 'AntigravitySuite.exe').is_file():
+        raise ValueError('便携更新包缺少 AntigravitySuite.exe')
+    return dest
 
 
 class SuiteUpdater:
@@ -91,15 +159,36 @@ class SuiteUpdater:
         self.task=None;self.check_lock=asyncio.Lock();self.start_lock=asyncio.Lock();self.release=None
         self.checked_at=0;self.last_check_error=''
         self.controller=detect_controller()
+        self.windows_mode=detect_windows_update_mode()
         old=self.job_status()
         if old.get('phase') in BUSY_PHASES:
-            try:
-                command=(Path('/proc')/str(old['worker_pid'])/'cmdline').read_bytes()
-                alive=old['job_id'].encode() in command
-            except (OSError,KeyError):alive=False
-            if not alive:
-                atomic_json(self.status_file,dict(old,phase='error',message='可能是上次更新进程意外退出，请检查服务状态后重试'))
-                (self.root/'update.lock').unlink(missing_ok=True)
+            completed_version = False
+            if old.get('target_version'):
+                try:
+                    completed_version = version_tuple(self.current_version()) >= version_tuple(old['target_version'])
+                except ValueError:
+                    completed_version = False
+            if completed_version:
+                atomic_json(
+                    self.status_file,
+                    dict(old, phase='success', message='已自动更新至 v' + self.current_version(), finished_at=time.time()),
+                )
+                (self.root / 'update.lock').unlink(missing_ok=True)
+                old_job_dir = self.root / str(old.get('job_id') or '')
+                if old.get('job_id') and old_job_dir.is_dir():
+                    shutil.rmtree(old_job_dir, ignore_errors=True)
+            else:
+                alive = False
+                if sys.platform == 'win32':
+                    alive = bool(old.get('worker_pid') and is_pid_running(old.get('worker_pid')))
+                else:
+                    try:
+                        command=(Path('/proc')/str(old['worker_pid'])/'cmdline').read_bytes()
+                        alive=old['job_id'].encode() in command
+                    except (OSError,KeyError):alive=False
+                if not alive:
+                    atomic_json(self.status_file,dict(old,phase='error',message='可能是上次更新进程意外退出，请检查服务状态后重试'))
+                    (self.root/'update.lock').unlink(missing_ok=True)
 
     def current_version(self):
         path = RESOURCE_DIR / 'VERSION'
@@ -116,17 +205,35 @@ class SuiteUpdater:
     def status(self):
         latest=self.release['tag_name'][1:] if self.release else None
         current=self.current_version()
+        if self.windows_mode:
+            supported = True
+            support_reason = (
+                'Windows 安装版一键更新：自动下载官方安装程序、校验 SHA-256、静默覆盖安装并重启（保留全部账号、代理与聊天记录）。'
+                if self.windows_mode == 'installer'
+                else 'Windows 便携版一键更新：自动下载官方便携包、校验 SHA-256、替换程序文件并重启（保留全部账号、代理与聊天记录）。'
+            )
+        elif self.controller:
+            supported = bool(os.access(SUITE_DIR, os.W_OK))
+            support_reason = '' if supported else '管理服务没有源码目录写权限，无法自动更新'
+        else:
+            supported = False
+            support_reason = (
+                '当前为 Windows 源码开发运行模式，不支持覆盖安装包自更新；请使用官方安装包或 git pull 更新'
+                if sys.platform == 'win32'
+                else '此部署未识别到可控制的 systemd 或 Supervisor 服务，请使用部署说明升级'
+            )
         return dict(current_version=current,latest_version=latest,
             update_available=bool(latest and version_tuple(latest)>version_tuple(current)),
-            supported=bool(self.controller and os.access(SUITE_DIR,os.W_OK)),
-            support_reason='' if self.controller else ('Windows 本地版支持检查新版本，请前往 GitHub 发布页下载最新版更新' if sys.platform=='win32' else '此部署未识别到可控制的 systemd 或 Supervisor 服务，请使用部署说明升级'),
+            supported=supported,
+            support_reason=support_reason,
+            update_mode=self.windows_mode or ('service' if self.controller else 'manual'),
             checked_at=self.checked_at,check_error=self.last_check_error,release_url=self.release.get('html_url') if self.release else None,
             notes=(self.release.get('body') or '')[:16000] if self.release else '',job=self.job_status())
 
-    async def _download(self,url,dest,limit,expected_size=None):
-        timeout=aiohttp.ClientTimeout(total=180,sock_connect=15)
-        async with aiohttp.ClientSession(timeout=timeout,trust_env=False,cookie_jar=aiohttp.DummyCookieJar()) as client:
-            async with client.get(url,headers={'User-Agent':'antigravity-suite-updater','Accept':'application/vnd.github+json'},allow_redirects=True) as response:
+    async def _download_once(self,url,dest,limit,expected_size=None,proxy_url=None,trust_env=False):
+        timeout=aiohttp.ClientTimeout(total=240,sock_connect=15)
+        async with aiohttp.ClientSession(timeout=timeout,trust_env=trust_env,cookie_jar=aiohttp.DummyCookieJar()) as client:
+            async with client.get(url,headers={'User-Agent':'antigravity-suite-updater','Accept':'application/vnd.github+json'},allow_redirects=True,proxy=proxy_url) as response:
                 if response.status!=200:raise ValueError('发布服务器暂时不可用，请稍后重试')
                 final=urlsplit(str(response.url))
                 if final.scheme!='https' or final.hostname not in {'api.github.com','github.com','release-assets.githubusercontent.com','objects.githubusercontent.com'}:
@@ -138,6 +245,23 @@ class SuiteUpdater:
                         if size>limit:raise ValueError('发布附件超过大小限制')
                         output.write(content)
                 if expected_size is not None and size!=expected_size:raise ValueError('发布附件下载不完整')
+
+    async def _download(self,url,dest,limit,expected_size=None):
+        trust_env = bool(sys.platform == 'win32' and self.state.is_local_mode())
+        try:
+            await self._download_once(url,dest,limit,expected_size=expected_size,trust_env=trust_env)
+            return
+        except Exception:
+            if sys.platform != 'win32' or not self.state.is_local_mode():
+                raise
+        # On Windows local mode, fall back to the active profile's bound proxy if direct GitHub failed.
+        active = self.state.profiles.get_profile(self.state.active) if getattr(self.state, 'active', None) else None
+        upstream = self.state.proxy_url(active) if active and active.get('proxy_id') else None
+        if not upstream:
+            raise ValueError('连接 GitHub 失败，请检查网络或代理设置后重试')
+        from outbound_proxy import OutboundProxy
+        async with OutboundProxy(upstream) as bridge:
+            await self._download_once(url,dest,limit,expected_size=expected_size,proxy_url=bridge.url,trust_env=False)
 
     async def check(self):
         async with self.check_lock:
@@ -151,9 +275,22 @@ class SuiteUpdater:
                     raise ValueError('只支持正式发布版本')
                 if release.get('html_url')!='https://github.com/'+REPOSITORY+'/releases/tag/'+release['tag_name']:
                     raise ValueError('发布信息来源无效')
-                name='antigravity-suite-'+release['tag_name']+'-source.zip'
-                release_asset(release,name);release_asset(release,name+'.sha256')
+                if self.windows_mode:
+                    win_name = _windows_asset_name(release['tag_name'], self.windows_mode)
+                    try:
+                        release_asset(release, win_name, max_size=128 * 1024 * 1024)
+                        release_asset(release, win_name + '.sha256', max_size=4096)
+                    except ValueError as exc:
+                        raise ValueError('新版 Windows 安装包正在云端构建上传中，请稍等 1–2 分钟后再点检查更新') from exc
+                else:
+                    name='antigravity-suite-'+release['tag_name']+'-source.zip'
+                    release_asset(release,name);release_asset(release,name+'.sha256')
                 self.release=release;self.checked_at=time.time();self.last_check_error=''
+            except ValueError as err:
+                msg = str(err)
+                self.release=None
+                self.last_check_error = msg if ('Windows' in msg or '正式发布' in msg or '来源' in msg) else '可能是 GitHub 暂时不可用、请求限速或网络连接失败，请稍后重试'
+                raise ValueError(self.last_check_error)
             except Exception:
                 self.release=None;self.last_check_error='可能是 GitHub 暂时不可用、请求限速或网络连接失败，请稍后重试'
                 raise ValueError(self.last_check_error)
@@ -163,10 +300,12 @@ class SuiteUpdater:
     async def start(self):
         async with self.start_lock:
             if self.busy():return self.status()
-            if not self.controller:raise ValueError(self.status()['support_reason'])
+            if not self.controller and not self.windows_mode:
+                raise ValueError(self.status()['support_reason'])
             await self.check()
             if not self.status()['update_available']:return self.status()
-            if not os.access(SUITE_DIR,os.W_OK):raise ValueError('管理服务没有源码目录写权限，无法自动更新')
+            if not self.windows_mode and not os.access(SUITE_DIR,os.W_OK):
+                raise ValueError('管理服务没有源码目录写权限，无法自动更新')
             if shutil.disk_usage(self.state.data).free<256*1024*1024:raise ValueError('可用磁盘空间不足，请至少保留 256MB 后再更新')
             ensure_private_dir(self.root, mode=0o700)
             job_id=secrets.token_hex(12);lock=self.root/'update.lock'
@@ -180,10 +319,85 @@ class SuiteUpdater:
             resume_profile_id=s.active if (engine_running or s.supervisor.active_port) and not s.cfg.get('native_logged_out') else None
             plan=dict(job_id=job_id,job_dir=str(job),live=str(SUITE_DIR),data=str(self.state.data),
                 source=str(job/'source'),state_file=str(self.status_file),controller=self.controller,
+                windows_mode=self.windows_mode,
                 version=self.release['tag_name'][1:],started_at=time.time(),resume_profile_id=resume_profile_id)
             atomic_json(self.status_file,dict(job_id=job_id,phase='queued',message='更新任务已提交',target_version=plan['version'],started_at=plan['started_at']))
-            self.task=asyncio.create_task(self.prepare(plan,dict(self.release)))
+            if self.windows_mode:
+                self.task=asyncio.create_task(self.prepare_windows(plan,dict(self.release)))
+            else:
+                self.task=asyncio.create_task(self.prepare(plan,dict(self.release)))
             return self.status()
+
+    async def prepare_windows(self,plan,release):
+        from update_worker import progress
+        job=Path(plan['job_dir']);lock=self.root/'update.lock'
+        mode = plan.get('windows_mode') or self.windows_mode or 'installer'
+        try:
+            name = _windows_asset_name(release['tag_name'], mode)
+            progress(plan,'downloading',f'正在从 GitHub 下载 Windows 更新包（{name}）…')
+            asset = release_asset(release, name, max_size=128 * 1024 * 1024)
+            checksum = release_asset(release, name + '.sha256', max_size=4096)
+            local_pkg = job / name
+            local_sha = job / (name + '.sha256')
+            await self._download(asset['browser_download_url'], local_pkg, 128 * 1024 * 1024, asset['size'])
+            await self._download(checksum['browser_download_url'], local_sha, 4096, checksum['size'])
+            progress(plan,'verifying','正在校验 Windows 更新包 SHA-256…')
+            text = local_sha.read_text(encoding='utf-8').strip()
+            if not re.fullmatch(r'[a-fA-F0-9]{64}\s+\*?' + re.escape(name), text):
+                raise ValueError('发布校验文件格式无效')
+            expected = text.split()[0].lower()
+            actual = hashlib.sha256(local_pkg.read_bytes()).hexdigest()
+            if actual != expected:
+                raise ValueError('Windows 更新包 SHA256 校验不匹配')
+            digest = asset.get('digest')
+            if digest and digest != 'sha256:' + actual:
+                raise ValueError('GitHub 发布附件校验值不匹配')
+
+            install_dir = Path(sys.executable).resolve().parent
+            if mode == 'installer':
+                progress(plan,'installing','校验通过，正在启动静默覆盖安装程序…')
+                cmd = [
+                    str(local_pkg),
+                    '/VERYSILENT',
+                    '/SUPPRESSMSGBOXES',
+                    '/NORESTART',
+                    '/SP-',
+                    '/RELAUNCH',
+                    f'/DIR={install_dir}',
+                ]
+                proc = await asyncio.to_thread(_launch_windows_detached, cmd, job)
+            else:
+                progress(plan,'installing','校验通过，正在解压便携更新包…')
+                extracted = await asyncio.to_thread(_extract_portable_zip, local_pkg, job / 'portable')
+                ps1 = job / 'apply-portable-update.ps1'
+                src_q = str(extracted).replace("'", "''")
+                dst_q = str(install_dir).replace("'", "''")
+                exe_q = str(install_dir / 'AntigravitySuite.exe').replace("'", "''")
+                job_q = str(job).replace("'", "''")
+                ps1.write_text(
+                    f"$ErrorActionPreference = 'SilentlyContinue'\n"
+                    f"for ($i = 0; $i -lt 40; $i++) {{\n"
+                    f"  if (-not (Get-Process -Id {os.getpid()} -ErrorAction SilentlyContinue)) {{ break }}\n"
+                    f"  Start-Sleep -Milliseconds 250\n"
+                    f"}}\n"
+                    f"taskkill /IM AntigravitySuite.exe /F | Out-Null\n"
+                    f"Start-Sleep -Milliseconds 400\n"
+                    f"Copy-Item -Path '{src_q}\\*' -Destination '{dst_q}' -Recurse -Force\n"
+                    f"Start-Process -FilePath '{exe_q}' -WorkingDirectory '{dst_q}'\n"
+                    f"Start-Sleep -Seconds 2\n"
+                    f"Remove-Item -Path '{job_q}' -Recurse -Force\n",
+                    encoding='utf-8',
+                )
+                cmd = ['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', str(ps1)]
+                proc = await asyncio.to_thread(_launch_windows_detached, cmd, job)
+
+            progress(plan,'restarting','正在自动覆盖安装并重启 Antigravity Suite，请稍候…',worker_pid=getattr(proc,'pid',None))
+            await asyncio.sleep(0.8)
+            if callable(getattr(self.state, 'on_app_exit', None)):
+                self.state.on_app_exit()
+        except Exception as exc:
+            progress(plan,'error',f'Windows 自动更新失败：{exc}')
+            if lock.is_file() and lock.read_text(encoding='utf-8').strip()==plan['job_id']:lock.unlink()
 
     async def prepare(self,plan,release):
         from update_worker import progress
