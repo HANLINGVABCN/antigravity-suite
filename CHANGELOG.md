@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.11.1 — 2026-12-15
+
+- **修复 Windows 快捷方式点击无反应与必须「以管理员身份运行」才能打开反重力的根因**：
+  - 修复 Python 3.11.9+（CVE-2024-4030）在 Windows 上调用 `mkdir(..., mode=0o700)` 生成受保护 DACL（`D:P` 仅限 `SYSTEM / Administrators / OWNER RIGHTS`）导致安装器或管理员模式创建 `%APPDATA%\AntigravitySuite` 后将普通用户永久锁死（`Access is denied`）的致命问题，统一通过 `platform_support.fs.ensure_private_dir()` 在 Windows 上保留继承的当前用户私有 ACL（Linux/POSIX 仍保持 `0o700`）。
+  - 修复 Inno Setup 安装脚本 `[Run]` 条目缺少 `runasoriginaluser` 的问题，并在管理员升级安装时自动先执行 `--repair-permissions` 解除旧版 v0.11.0 遗留的目录权限锁定，随后以当前普通用户身份配置自启、接管快捷方式并启动套件。
+  - 新增启动前目录权限自检与一键 UAC 修复弹窗（即使直接运行绿色便携版也能自动修复旧版遗留权限锁定），并为 `--noconsole` 模式补齐端口占用及启动异常的原生提示弹窗，不再静默闪退。
+- **修复双击快捷方式无反应（单实例唤起）与快捷启动反馈**：
+  - 当后台已有 Antigravity Suite 实例运行时，再次双击桌面/开始菜单快捷方式会直接唤起或聚焦控制管理大厅窗口并正常退出，不再因端口占用静默崩溃。
+  - 增强 `--launch-antigravity`：支持识别「正在启动中」状态避免误报错；若启动失败则自动弹出控制大厅并提示明确错误；窗口聚焦支持匹配 Electron 子进程树。
+- **控制管理大厅改为独立桌面应用窗口打开**：
+  - 在 Windows 上优先使用系统自带 Microsoft Edge / Chrome 的 `--app=` 独立应用窗口模式（搭配独立窗口配置目录、`First Run` 静默跳过与内置应用图标，无标签栏/地址栏/书签栏），再次点击优先聚焦已有窗口；托盘菜单保留「在默认浏览器中打开」备选项。
+- **加固防直连守护安全条件**：仅在反重力本体有效且当前账号存在有效绑定代理节点时才触发自动重启拦截，并在后台启动失败时主动发出托盘通知。
+
 ## 0.11.0 — 2026-12-15
 
 - 新增 **Windows 本地桌面版**（`windows_app.py`、`windows_overlay.py`、`platform_support/`）：原生系统托盘、桌面无边框原生悬浮切号胶囊（不修改 `app.asar`）、可逆的桌面/开始菜单官方快捷方式接管（`--takeover-shortcuts` / `--restore-shortcuts`）、防直连裸奔后台守护（`enforce_managed_launch`）、本机 TUN 网卡感知与回环免登录模式（`local_mode`，带 DNS Rebinding 防护）。

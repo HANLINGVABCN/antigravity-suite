@@ -7,7 +7,7 @@ import sys
 import platform
 from pathlib import Path
 
-from platform_support.fs import atomic_write_bytes
+from platform_support.fs import atomic_write_bytes, ensure_private_dir
 from platform_support.paths import default_antigravity_bin, default_data_dir
 
 IS_WINDOWS = sys.platform == 'win32'
@@ -73,7 +73,7 @@ def _safe_print(message):
 def load_config(data_dir=None):
     target_dir = resolve_data_dir(data_dir)
     config_file = target_dir / 'config.json'
-    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_private_dir(target_dir, mode=0o700)
     cfg = default_config(target_dir)
     if config_file.exists():
         with config_file.open(encoding='utf-8') as f: saved = json.load(f)

@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from platform_support.fs import safe_ensure_dir, safe_own_tree, sqlite_ro_uri
+from platform_support.fs import ensure_private_dir, safe_ensure_dir, safe_own_tree, sqlite_ro_uri
 
 DIRECTORIES=('conversations','brain')
 DATABASE='conversation_summaries.db'
@@ -44,8 +44,8 @@ class SharedHistory:
         self.legacy_root=self.data_dir/'shared-history'
         self.location=self.data_dir/'history-location.json'
         self.root=Path(json.loads(self.location.read_text(encoding='utf-8'))['root']) if self.location.is_file() else self.legacy_root
-        self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
-        for name in DIRECTORIES:(self.root/name).mkdir(exist_ok=True,mode=0o700)
+        ensure_private_dir(self.root, mode=0o700)
+        for name in DIRECTORIES: ensure_private_dir(self.root/name, mode=0o700)
 
     def use_native(self,native):
         """Fix the library at the original client's directory; no ongoing syncing."""
@@ -58,11 +58,11 @@ class SharedHistory:
             native=next(iter(parents))
         native=native.resolve()
         if self.location.is_file() and self.root.resolve()!=native:raise ValueError('聊天库位置已固定，不能随账号改变')
-        native.mkdir(parents=True,exist_ok=True,mode=0o700)
+        ensure_private_dir(native, mode=0o700)
         for name in DIRECTORIES:
             path=native/name
             if path.is_symlink():raise ValueError('聊天目录入口不能指向其他库')
-            path.mkdir(exist_ok=True,mode=0o700)
+            ensure_private_dir(path, mode=0o700)
         self.root=native
         from history_transfer import recover
         recover(self)
@@ -177,7 +177,7 @@ class SharedHistory:
 
     def attach(self,home):
         native=Path(home)/'.gemini/antigravity'
-        native.mkdir(parents=True,exist_ok=True,mode=0o700)
+        ensure_private_dir(native, mode=0o700)
         for name in DIRECTORIES:
             path=native/name;target=self.root/name
             if path.is_symlink():

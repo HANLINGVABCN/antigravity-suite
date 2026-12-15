@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from config import atomic_json
 from native_runtime import own_tree
-from platform_support.fs import unlink_with_retry
+from platform_support.fs import ensure_private_dir, unlink_with_retry
 from platform_support.paths import default_config_dir
 
 IS_WINDOWS = sys.platform == 'win32'
@@ -29,7 +29,7 @@ class SessionOperations:
             native.validate(spec)
             return dict(spec)
         if not create:return None
-        home=s.profiles.legacy_home;home.mkdir(parents=True,exist_ok=True,mode=0o700)
+        home=s.profiles.legacy_home;ensure_private_dir(home, mode=0o700)
         return dict(id=hashlib.sha256(str(home.resolve()).encode()).hexdigest()[:32],runtime_kind='internal-login',
             native_home=str(home.resolve()),native_config_dir=str(default_config_dir(home.resolve())),
             native_uid=os.geteuid() if hasattr(os,'geteuid') else 0,native_binary=s.cfg['antigravity_bin'],

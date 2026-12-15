@@ -8,6 +8,7 @@ import shutil
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
+from platform_support.fs import ensure_private_dir
 
 
 class CoreInstaller:
@@ -50,7 +51,7 @@ class CoreInstaller:
             from desktop_guard import restore
             await asyncio.to_thread(restore,Path(self.cfg.get('data_dir',self.cfg['runtime_home'])))
             backups=Path(self.cfg.get('data_dir',self.cfg['runtime_home'])).parent/'antigravity-suite-backups'
-            backups.mkdir(parents=True,exist_ok=True,mode=0o700)
+            ensure_private_dir(backups, mode=0o700)
             target=backups/('uninstalled-antigravity-'+str(time.time_ns()))
             await asyncio.to_thread(shutil.move,str(directory),str(target))
             self.cfg['antigravity_bin']=str(root/'antigravity');self.supervisor.antigravity_bin=self.cfg['antigravity_bin']

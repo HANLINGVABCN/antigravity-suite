@@ -5,7 +5,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from platform_support.fs import atomic_replace, unlink_with_retry
+from platform_support.fs import atomic_replace, ensure_private_dir, unlink_with_retry
 
 
 class HistoryTransfer:
@@ -13,7 +13,7 @@ class HistoryTransfer:
         from shared_history import SharedHistory,DATABASE,DIRECTORIES
         if mode not in ('merge','replace'):raise ValueError('聊天导入方式必须为合并或覆盖')
         self.history=history;self.temporary=tempfile.TemporaryDirectory(dir=history.root.parent,prefix='.history-transfer-')
-        self.folder=Path(self.temporary.name);self.old=self.folder/'old';self.old.mkdir(mode=0o700)
+        self.folder=Path(self.temporary.name);self.old=self.folder/'old';ensure_private_dir(self.old, mode=0o700)
         self.builder=SharedHistory(self.folder/'new');self.changed=[];self.committed=False
         self.journal=self.folder/'journal.json';self.planned=[]
         self.entries=(*DIRECTORIES,DATABASE,DATABASE+'-wal',DATABASE+'-shm',DATABASE+'-journal','conflicts')

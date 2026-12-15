@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from config import RESOURCE_DIR, SUITE_DIR, atomic_json
+from platform_support.fs import ensure_private_dir
 from service_control import detect_controller, launch_worker
 
 
@@ -44,7 +45,7 @@ def safe_source_name(name):
 
 
 def extract_release(archive,source,version):
-    source=Path(source);source.mkdir(parents=True,exist_ok=True,mode=0o700)
+    source=Path(source);ensure_private_dir(source, mode=0o700)
     files={};total=0
     with zipfile.ZipFile(archive) as bundle:
         if len(bundle.infolist())>2000:raise ValueError('更新包文件数量超出限制')
@@ -56,7 +57,7 @@ def extract_release(archive,source,version):
             if name in files or item.external_attr>>16 & 0o170000==0o120000:
                 raise ValueError('更新包包含重复文件或符号链接')
             if item.file_size>4*1024*1024:raise ValueError('更新包大小超出限制')
-            target=source/name;target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+            target=source/name;ensure_private_dir(target.parent, mode=0o700)
             digest=hashlib.sha256();file_bytes=0
             with bundle.open(item,'r') as src, target.open('wb') as out:
                 while True:
@@ -140,7 +141,7 @@ class SuiteUpdater:
 
     async def check(self):
         async with self.check_lock:
-            self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
+            ensure_private_dir(self.root, mode=0o700)
             path=self.root/'release-check.json'
             try:
                 await self._download(RELEASE_API,path,1024*1024)
@@ -167,13 +168,13 @@ class SuiteUpdater:
             if not self.status()['update_available']:return self.status()
             if not os.access(SUITE_DIR,os.W_OK):raise ValueError('管理服务没有源码目录写权限，无法自动更新')
             if shutil.disk_usage(self.state.data).free<256*1024*1024:raise ValueError('可用磁盘空间不足，请至少保留 256MB 后再更新')
-            self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
+            ensure_private_dir(self.root, mode=0o700)
             job_id=secrets.token_hex(12);lock=self.root/'update.lock'
             try:
                 fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
             except FileExistsError:raise ValueError('已有更新任务，请等待它结束后重试')
             with os.fdopen(fd,'w') as output:output.write(job_id)
-            job=self.root/job_id;job.mkdir(mode=0o700)
+            job=self.root/job_id;ensure_private_dir(job, mode=0o700)
             s=self.state
             engine_running=bool(s.supervisor.process and s.supervisor.process.poll() is None)
             resume_profile_id=s.active if (engine_running or s.supervisor.active_port) and not s.cfg.get('native_logged_out') else None

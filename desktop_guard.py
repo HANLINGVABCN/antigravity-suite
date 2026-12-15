@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from config import SUITE_DIR,atomic_json
+from platform_support.fs import ensure_private_dir
 
 MARKER="/* antigravity-suite-native-guard-v1 */"
 PRELOAD_END="/* antigravity-suite-native-preload-end */"
@@ -100,7 +101,7 @@ def install(binary,data_dir,engine_running=False):
     from discovery import engine_processes
     if engine_running or any(Path(p['executable']).resolve()==Path(binary).resolve() for p in engine_processes()):
         raise ValueError('需要停止使用此本体的所有反重力实例后更新原生退出保护')
-    backup=Path(data_dir)/'desktop-guard-backups';backup.mkdir(parents=True,exist_ok=True,mode=0o700)
+    backup=Path(data_dir)/'desktop-guard-backups';ensure_private_dir(backup, mode=0o700)
     digest=hashlib.sha256(archive.read_bytes()).hexdigest();saved=backup/(digest+'.asar')
     previous=backup/'manifest.json'
     original_digest=digest

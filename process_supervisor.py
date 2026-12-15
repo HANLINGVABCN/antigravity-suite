@@ -11,7 +11,7 @@ import tempfile
 import hashlib
 from pathlib import Path
 from discovery import engine_processes,config_dir_for
-from platform_support.fs import open_log_nofollow, safe_ensure_dir
+from platform_support.fs import ensure_private_dir, open_log_nofollow, safe_ensure_dir
 from platform_support.win32 import wait_lockfile_released
 from process_tracking import ExistingProcess,stop_process,process_ports,process_csrf_token
 
@@ -134,7 +134,7 @@ class ProcessSupervisor:
                 raise RuntimeError('已有反重力实例未就绪；请查看它的原生运行日志')
             if not self.installed(): raise RuntimeError('反重力本体尚未安装')
             self.ensure_xvfb()
-            self.runtime_home.mkdir(parents=True,exist_ok=True,mode=0o700)
+            ensure_private_dir(self.runtime_home, mode=0o700)
             env=os.environ.copy()
             if self.native:env.update(self.session_env)
             if self._temp:self._temp.cleanup()

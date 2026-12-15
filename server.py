@@ -17,6 +17,7 @@ from aiohttp import web
 from config import DATA_DIR, RESOURCE_DIR, SUITE_DIR, atomic_json, check_password, hash_password, load_config, save_config
 from core_installer import CoreInstaller
 from gateway import proxy
+from platform_support.fs import ensure_private_dir
 from platform_support.win32 import detect_tun_interfaces, focus_process_window, win_memory_info
 from process_supervisor import ProcessSupervisor
 from profile_manager import ProfileManager
@@ -163,13 +164,22 @@ class SuiteState:
             if (IS_WINDOWS and self.cfg.get('enforce_managed_launch') and self.native_requires_restart
                     and self.active and not self.cfg.get('native_logged_out')
                     and time.monotonic()-self._last_enforce_at>8):
-                self._last_enforce_at=time.monotonic()
-                logging.warning('检测到未携带绑定代理的 Antigravity 直连实例，正在自动拦截并通过绑定代理重启')
-                if callable(self.on_notify):
-                    try:self.on_notify('Antigravity Suite 代理守护','已拦截直连启动，正在通过绑定代理重新启动 Antigravity')
-                    except Exception:pass
-                try:self.request_start(self.active,restart=True,bypass_cooldown=True)
-                except ValueError:pass
+                active_prof = self.profiles.get_profile(self.active)
+                bound_proxy_id = active_prof.get('proxy_id') if active_prof else None
+                can_relaunch = bool(
+                    active_prof
+                    and bound_proxy_id
+                    and self.proxies.get_proxy(bound_proxy_id)
+                    and (not hasattr(self.supervisor, 'installed') or self.supervisor.installed())
+                )
+                if can_relaunch:
+                    self._last_enforce_at=time.monotonic()
+                    logging.warning('检测到未携带绑定代理的 Antigravity 直连实例，正在自动拦截并通过绑定代理重启')
+                    if callable(self.on_notify):
+                        try:self.on_notify('Antigravity Suite 代理守护','已拦截直连启动，正在通过绑定代理重新启动 Antigravity')
+                        except Exception:pass
+                    try:self.request_start(self.active,restart=True,bypass_cooldown=True)
+                    except ValueError:pass
         elif self._runtime_running is True or exits>self._runtime_exit_sequence:
             self.cfg['engine_stopped']=True;self.login_environment_open=False;self._auth_cache=None
             self.native_requires_restart=False;changed=True
@@ -339,6 +349,9 @@ class SuiteState:
             except Exception as e:
                 self.last_error=str(e)
                 self.diagnostics[target]=dict(status='abnormal',severity='error',reason='可能是启动环境、运行文件或代理连接存在问题：'+str(e),checked_at=time.time())
+                if callable(self.on_notify):
+                    try:self.on_notify('Antigravity 启动失败', str(e))
+                    except Exception:pass
             finally: self.starting_profile_id=None
         self.launch_task=asyncio.create_task(launch())
     def request_detection(self, target):
@@ -376,7 +389,11 @@ class SuiteState:
                             self.cfg['login_environment']=True;self.persist()
                         finally:
                             self.busy=False;self.supervisor.is_restarting=False
-            except Exception as error:self.last_error=str(error)
+            except Exception as error:
+                self.last_error=str(error)
+                if callable(self.on_notify):
+                    try:self.on_notify('Antigravity 启动失败', str(error))
+                    except Exception:pass
             finally:self.opening_login=False
         self.launch_task=asyncio.create_task(launch())
     async def activate(self,target):
@@ -720,7 +737,7 @@ async def api(request):
         async with s.lock:
             s.prune_imports()
             if len(s.pending_imports)>=16:raise ValueError('待导入文件过多，请完成已有导入后重试')
-            temporary=s.data/'.pending-imports';temporary.mkdir(parents=True,exist_ok=True,mode=0o700)
+            temporary=s.data/'.pending-imports';ensure_private_dir(temporary, mode=0o700)
         fd,name=tempfile.mkstemp(dir=temporary,prefix='profile-',suffix='.tar.gz');os.close(fd)
         file=Path(name)
         try:

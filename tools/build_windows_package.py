@@ -223,6 +223,20 @@ def smoke_test_executable(exe_path):
                 body = resp.read().decode('utf-8', errors='replace')
                 if resp.status != 200 or 'Antigravity' not in body:
                     raise RuntimeError('Smoke test failed: portal page did not render')
+            # Verify single-instance detection exits cleanly (0) instead of failing with port-in-use.
+            second = subprocess.run(
+                [str(exe_path), '--no-tray', '--no-overlay', '--no-browser', '--port', str(port), '--data-dir', str(data_dir)],
+                capture_output=True, text=True, timeout=15,
+            )
+            if second.returncode != 0:
+                raise RuntimeError(f'Smoke test failed: second launch did not exit 0 (rc={second.returncode})')
+            # Verify --repair-permissions CLI succeeds on the data dir.
+            repair = subprocess.run(
+                [str(exe_path), '--repair-permissions', '--data-dir', str(data_dir)],
+                capture_output=True, text=True, timeout=15,
+            )
+            if repair.returncode != 0:
+                raise RuntimeError(f'Smoke test failed: --repair-permissions exited {repair.returncode}')
             print(f'Smoke test passed: {exe_path.name} served v{status_data.get("suite_version")} on port {port}')
         finally:
             if proc.poll() is None:

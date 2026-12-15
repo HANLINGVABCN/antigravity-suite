@@ -16,7 +16,18 @@ from pathlib import Path
 from aiohttp import web
 
 from config import SUITE_DIR, load_config, resolve_data_dir, save_config
-from platform_support.win32 import get_windows_autostart, set_windows_autostart
+from platform_support.fs import ensure_private_dir
+from platform_support.win32 import (
+    IS_WINDOWS,
+    check_dir_accessible,
+    elevate_repair_permissions,
+    get_windows_autostart,
+    is_windows_admin,
+    open_portal_window,
+    repair_windows_dir_permissions,
+    set_windows_autostart,
+    show_windows_message,
+)
 from platform_support.win_shortcuts import restore_shortcuts, shortcut_status, takeover_shortcuts
 from server import create_app
 
@@ -59,19 +70,36 @@ def _api_request(url, method='GET', payload=None, timeout=2.0):
     data = json.dumps(payload).encode('utf-8') if payload is not None else None
     headers = {'Content-Type': 'application/json'} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with _loopback_opener().open(req, timeout=timeout) as resp:
-        return resp.status, json.loads(resp.read(1024 * 1024).decode('utf-8'))
+    try:
+        with _loopback_opener().open(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read(1024 * 1024).decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        detail = ''
+        try:
+            body = json.loads(exc.read(65536).decode('utf-8', errors='replace'))
+            detail = body.get('error') or ''
+        except Exception:
+            detail = ''
+        raise RuntimeError(detail or f'后台接口返回异常（HTTP {exc.code}）') from exc
+
+
+def _probe_running_suite(cfg, timeout=1.2):
+    """Check whether an Antigravity Suite instance is already serving on the configured port."""
+    try:
+        status_code, payload = _api_request(base_url(cfg) + '/__suite/api/status', timeout=timeout)
+        if status_code == 200 and isinstance(payload, dict) and (
+            'suite_version' in payload or 'engine_running' in payload or 'local_mode' in payload
+        ):
+            return True, payload
+    except Exception:
+        pass
+    return False, None
 
 
 def launch_antigravity_via_suite(cfg, data_dir=None, port=None, wait_timeout=12.0):
     """Ensure Antigravity Suite is running first, then start or focus Antigravity through it."""
     url = base_url(cfg)
-    running_suite = False
-    try:
-        status_code, _ = _api_request(url + '/__suite/api/status', timeout=1.2)
-        running_suite = status_code == 200
-    except Exception:
-        running_suite = False
+    running_suite, st = _probe_running_suite(cfg, timeout=1.2)
 
     if not running_suite:
         python_exe = Path(sys.executable)
@@ -92,21 +120,19 @@ def launch_antigravity_via_suite(cfg, data_dir=None, port=None, wait_timeout=12.
 
         deadline = time.monotonic() + wait_timeout
         while time.monotonic() < deadline:
-            try:
-                status_code, _ = _api_request(url + '/__suite/api/status', timeout=1.0)
-                if status_code == 200:
-                    running_suite = True
-                    break
-            except Exception:
-                time.sleep(0.25)
+            running_suite, st = _probe_running_suite(cfg, timeout=1.0)
+            if running_suite:
+                break
+            time.sleep(0.25)
 
-    if not running_suite:
-        raise RuntimeError('未能启动 Antigravity Suite 后台服务，请检查端口或日志')
+    if not running_suite or not isinstance(st, dict):
+        raise RuntimeError('未能启动 Antigravity Suite 后台服务，请检查端口占用或日志')
 
-    _, st = _api_request(url + '/__suite/api/status', timeout=2.0)
     if st.get('engine_running') and st.get('antigravity_ready'):
         _api_request(url + '/__suite/api/system/focus', method='POST', payload={}, timeout=2.0)
         return 'focused'
+    if st.get('starting_profile_id') or st.get('busy'):
+        return 'starting'
 
     _api_request(url + '/__suite/api/system/start', method='POST', payload={}, timeout=3.0)
     return 'started'
@@ -337,7 +363,8 @@ def build_tray_icon(server_thread, cfg, overlay=None, on_quit=None):
     menu = Menu(
         MenuItem(active_label, None, enabled=False),
         Menu.SEPARATOR,
-        MenuItem('打开控制管理大厅', lambda _i, _it: webbrowser.open(url), default=True),
+        MenuItem('打开控制管理大厅', lambda _i, _it: open_portal_window(url, cfg.get('data_dir')), default=True),
+        MenuItem('在默认浏览器中打开', lambda _i, _it: webbrowser.open(url)),
         MenuItem('快速切换账号', Menu(lambda: profile_items())),
         MenuItem(engine_action_label, toggle_engine),
         Menu.SEPARATOR,
@@ -381,11 +408,46 @@ def _configure_logging(data_dir):
         handlers.append(logging.StreamHandler(sys.stderr))
     try:
         log_dir = Path(data_dir).expanduser().resolve()
-        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_private_dir(log_dir, mode=0o700)
         handlers.append(logging.FileHandler(log_dir / 'suite-desktop.log', encoding='utf-8'))
     except OSError:
         pass
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', handlers=handlers or None, force=True)
+
+
+def _is_interactive_windows(args):
+    return IS_WINDOWS and not (args.no_tray and args.no_overlay and args.no_browser)
+
+
+def _ensure_accessible_data_dir(target_data_dir, interactive=True):
+    """Detect and offer one-click self-repair if target_data_dir was locked by legacy v0.11.0 admin ACL."""
+    if not IS_WINDOWS or check_dir_accessible(target_data_dir):
+        return True
+    if is_windows_admin():
+        return repair_windows_dir_permissions(target_data_dir)
+    if not interactive:
+        return False
+    accepted = show_windows_message(
+        'Antigravity Suite 权限修复',
+        f'检测到本地数据目录权限被管理员锁定：\n{target_data_dir}\n\n'
+        '这通常由旧版安装程序以管理员身份首次启动导致。\n'
+        '是否立即一键修复目录权限并正常启动？（只需在系统弹窗点一次“是”，之后不再需要管理员权限）',
+        kind='warning',
+        yes_no=True,
+    )
+    if not accepted:
+        return False
+    script = SUITE_DIR / 'windows_app.py'
+    repaired = elevate_repair_permissions(target_data_dir, script_path=script)
+    if not repaired:
+        show_windows_message(
+            'Antigravity Suite 权限修复未完成',
+            f'未能自动解除数据目录权限锁定：\n{target_data_dir}\n\n'
+            '请以管理员身份运行以下命令后重试：\n'
+            f'icacls "{target_data_dir}" /reset /T /C /Q',
+            kind='error',
+        )
+    return repaired
 
 
 def main(argv=None):
@@ -396,26 +458,53 @@ def main(argv=None):
     parser.add_argument('--data-dir', type=Path, default=None, help='本地私有数据目录')
     parser.add_argument('--no-tray', action='store_true', help='禁用系统托盘，仅在终端运行')
     parser.add_argument('--no-overlay', action='store_true', help='禁用桌面原生悬浮窗')
-    parser.add_argument('--no-browser', action='store_true', help='启动时不自动打开浏览器')
+    parser.add_argument('--no-browser', action='store_true', help='启动时不自动打开控制管理大厅窗口')
+    parser.add_argument('--browser-tab', action='store_true', help='在默认浏览器标签页中打开，而非独立应用窗口')
     parser.add_argument('--require-login', action='store_true', help='强制启用管理员密码登录（关闭本地免登录）')
     parser.add_argument('--launch-antigravity', action='store_true', help='确保本套件先运行，再通过本套件启动或激活 Antigravity')
     parser.add_argument('--takeover-shortcuts', action='store_true', help='接管当前用户桌面与开始菜单的 Antigravity 快捷方式（可还原）')
     parser.add_argument('--restore-shortcuts', action='store_true', help='恢复已接管的桌面与开始菜单快捷方式为官方默认')
     parser.add_argument('--install-autostart', action='store_true', help='写入当前用户 Windows 开机自启项并退出')
     parser.add_argument('--uninstall-autostart', action='store_true', help='移除当前用户 Windows 开机自启项并退出')
+    parser.add_argument('--repair-permissions', action='store_true', help='修复本地数据目录的 Windows NTFS 访问权限并退出')
+    parser.add_argument('--owner', default=None, help='配合 --repair-permissions 指定授权的 Windows 账户（DOMAIN\\User）')
     args = parser.parse_args(argv)
 
     if args.data_dir:
         os.environ['ANTIGRAVITY_SUITE_DATA'] = str(args.data_dir.expanduser().resolve())
     target_data_dir = resolve_data_dir(args.data_dir)
+
+    if args.repair_permissions:
+        ok = repair_windows_dir_permissions(target_data_dir, owner=args.owner)
+        return 0 if ok else 1
+
+    interactive = _is_interactive_windows(args)
+    if not _ensure_accessible_data_dir(target_data_dir, interactive=interactive):
+        return 1
+
     _configure_logging(target_data_dir)
 
     try:
         return _run_main(args, target_data_dir)
     except SystemExit:
         raise
-    except Exception:
+    except Exception as exc:
         logging.exception('Antigravity Suite 启动失败')
+        if interactive:
+            winerr = getattr(exc, 'winerror', None)
+            err_no = getattr(exc, 'errno', None)
+            if isinstance(exc, OSError) and (winerr == 10048 or err_no in (98, 10048)):
+                msg = (
+                    f'本地端口已被其他程序占用，Antigravity Suite 无法启动。\n\n'
+                    f'详细错误：{exc}\n'
+                    f'日志文件：{target_data_dir / "suite-desktop.log"}'
+                )
+            else:
+                msg = (
+                    f'Antigravity Suite 执行失败：{exc}\n\n'
+                    f'详细日志请查看：{target_data_dir / "suite-desktop.log"}'
+                )
+            show_windows_message('Antigravity Suite 启动提示', msg, kind='error')
         return 1
 
 
@@ -452,6 +541,7 @@ def _run_main(args, target_data_dir):
     if changed:
         save_config(cfg, target_data_dir)
 
+    prefer_app = not getattr(args, 'browser_tab', False)
     if args.takeover_shortcuts:
         res = takeover_shortcuts(cfg['data_dir'], SUITE_DIR, cfg.get('antigravity_bin'), port=args.port, custom_data_dir=args.data_dir)
         print(f"已接管 {res['count']} 个快捷方式：" + ', '.join(res['paths']))
@@ -461,11 +551,23 @@ def _run_main(args, target_data_dir):
         print(f"已恢复 {res['restored']} 个快捷方式。")
         return 0
     if args.launch_antigravity:
-        action = launch_antigravity_via_suite(cfg, data_dir=args.data_dir, port=args.port)
-        logging.info('已通过 Antigravity Suite 完成动作：%s', action)
-        return 0
+        try:
+            action = launch_antigravity_via_suite(cfg, data_dir=args.data_dir, port=args.port)
+            logging.info('已通过 Antigravity Suite 完成动作：%s', action)
+            return 0
+        except Exception:
+            if _probe_running_suite(cfg, timeout=1.0)[0]:
+                open_portal_window(portal_url(cfg), target_data_dir, prefer_app_window=prefer_app)
+            raise
 
     url = portal_url(cfg)
+    already_running, _ = _probe_running_suite(cfg, timeout=1.2)
+    if already_running:
+        logging.info('检测到 Antigravity Suite 已在后台运行，直接打开控制管理大厅：%s', url)
+        if not args.no_browser:
+            open_portal_window(url, target_data_dir, prefer_app_window=prefer_app)
+        return 0
+
     server_thread = LocalServerThread(cfg)
     server_thread.start()
     logging.info('Antigravity Suite 本地控制中心已启动：%s（local_mode=%s）', url, cfg.get('local_mode'))
@@ -476,7 +578,7 @@ def _run_main(args, target_data_dir):
             from windows_overlay import FloatingOverlay
             overlay = FloatingOverlay(server_thread, cfg, url)
         except Exception as exc:
-            logging.warning('无法初始化桌面悬浮窗，已继续运行托盘/网页模式：%s', exc)
+            logging.warning('无法初始化桌面悬浮窗，已继续运行托盘/应用窗口模式：%s', exc)
 
     tray = None
     if not args.no_tray:
@@ -490,17 +592,17 @@ def _run_main(args, target_data_dir):
             if tray is not None:
                 tray.run_detached()
             if not args.no_browser:
-                webbrowser.open(url)
+                open_portal_window(url, target_data_dir, prefer_app_window=prefer_app)
             overlay.run()
         elif tray is not None:
             def _setup(icon):
                 icon.visible = True
                 if not args.no_browser:
-                    webbrowser.open(url)
+                    open_portal_window(url, target_data_dir, prefer_app_window=prefer_app)
             tray.run(setup=_setup)
         else:
             if not args.no_browser:
-                webbrowser.open(url)
+                open_portal_window(url, target_data_dir, prefer_app_window=prefer_app)
             while server_thread._thread and server_thread._thread.is_alive():
                 server_thread._thread.join(timeout=0.5)
     except KeyboardInterrupt:

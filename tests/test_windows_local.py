@@ -390,6 +390,9 @@ def test_frozen_exe_autostart_shortcuts_and_windows_builder_helpers(tmp_path):
     iss = (Path(__file__).parents[1] / 'packaging' / 'windows' / 'AntigravitySuite.iss').read_text(encoding='utf-8')
     assert 'PrivilegesRequired=lowest' in iss
     assert '--restore-shortcuts' in iss and '--takeover-shortcuts' in iss
+    assert '--repair-permissions' in iss and 'runasoriginaluser' in iss
+    uninstall_section = iss.split('[UninstallRun]', 1)[1]
+    assert 'runasoriginaluser' not in uninstall_section
 
 
 def test_config_load_config_respects_dynamic_data_dir_and_cp1252_stdout(tmp_path, monkeypatch):
@@ -405,6 +408,122 @@ def test_config_load_config_respects_dynamic_data_dir_and_cp1252_stdout(tmp_path
     assert Path(cfg['data_dir']).resolve() == custom_dir.resolve()
     assert (custom_dir / 'config.json').is_file()
     assert (custom_dir / 'initial-credentials.txt').is_file()
+
+
+def test_ensure_private_dir_omits_mode_0700_on_windows_and_preserves_on_posix(tmp_path, monkeypatch):
+    import platform_support.fs as fs_mod
+
+    recorded = []
+    real_mkdir = Path.mkdir
+
+    def spy_mkdir(self, mode=0o777, parents=False, exist_ok=False):
+        recorded.append((self.name, mode))
+        return real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, 'mkdir', spy_mkdir)
+
+    monkeypatch.setattr(fs_mod, 'IS_WINDOWS', True)
+    fs_mod.ensure_private_dir(tmp_path / 'win_dir', mode=0o700)
+    assert recorded[-1] == ('win_dir', 0o777)
+
+    monkeypatch.setattr(fs_mod, 'IS_WINDOWS', False)
+    fs_mod.ensure_private_dir(tmp_path / 'posix_dir', mode=0o700)
+    assert recorded[-1] == ('posix_dir', 0o700)
+
+
+def test_open_portal_window_uses_app_mode_focus_and_browser_fallback(tmp_path, monkeypatch):
+    import platform_support.win32 as win32_mod
+
+    fake_edge = tmp_path / 'msedge.exe'
+    fake_edge.write_bytes(b'MZ')
+    data_dir = tmp_path / 'suite-data'
+
+    cmd = win32_mod.build_portal_window_command('http://127.0.0.1:18888/?portal=1', data_dir=data_dir, browser_exe=fake_edge)
+    assert cmd[0] == str(fake_edge)
+    assert '--app=http://127.0.0.1:18888/?portal=1' in cmd
+    assert '--no-first-run' in cmd
+    assert any(arg.startswith('--user-data-dir=') for arg in cmd)
+    assert (data_dir / 'portal-window' / 'First Run').is_file()
+
+    monkeypatch.setattr(win32_mod, 'IS_WINDOWS', True)
+    monkeypatch.setattr(win32_mod, 'focus_window_by_title', lambda _t: True)
+    assert win32_mod.open_portal_window('http://127.0.0.1:18888/?portal=1', data_dir=data_dir) == 'focused'
+
+    spawned = []
+    monkeypatch.setattr(win32_mod, 'focus_window_by_title', lambda _t: False)
+    monkeypatch.setattr(win32_mod, 'find_app_mode_browser', lambda: str(fake_edge))
+    monkeypatch.setattr(win32_mod.subprocess, 'Popen', lambda c, **kw: spawned.append(c))
+    assert win32_mod.open_portal_window('http://127.0.0.1:18888/?portal=1', data_dir=data_dir) == 'app_window'
+    assert spawned and spawned[0][0] == str(fake_edge)
+
+    opened = []
+    monkeypatch.setattr(win32_mod, 'find_app_mode_browser', lambda: None)
+    monkeypatch.setattr(win32_mod.webbrowser, 'open', lambda u: opened.append(u))
+    assert win32_mod.open_portal_window('http://127.0.0.1:18888/?portal=1', data_dir=data_dir) == 'browser'
+    assert opened == ['http://127.0.0.1:18888/?portal=1']
+
+
+def test_windows_app_single_instance_wakes_portal_window_instead_of_restarting_server(tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr(windows_app, '_probe_running_suite', lambda _cfg, timeout=1.2: (True, {'suite_version': '0.11.1', 'local_mode': True}))
+    monkeypatch.setattr(windows_app, 'open_portal_window', lambda url, data_dir=None, prefer_app_window=True: opened.append((url, Path(data_dir), prefer_app_window)))
+    monkeypatch.setattr(windows_app, 'LocalServerThread', lambda _cfg: (_ for _ in ()).throw(AssertionError('should not start duplicate server')))
+
+    rc = windows_app.main(['--data-dir', str(tmp_path), '--port', '19123', '--no-tray', '--no-overlay'])
+    assert rc == 0
+    assert opened == [('http://127.0.0.1:19123/?portal=1', tmp_path.resolve(), True)]
+
+
+def test_launch_antigravity_handles_starting_state_and_opens_portal_on_error(tmp_path, monkeypatch):
+    cfg = config(tmp_path)
+    cfg['local_mode'] = True
+    cfg['listen_host'] = '127.0.0.1'
+    cfg['listen_port'] = 18888
+
+    monkeypatch.setattr(
+        windows_app, '_api_request',
+        lambda url, method='GET', payload=None, timeout=2.0: (200, {'engine_running': False, 'starting_profile_id': 'abc', 'busy': True}),
+    )
+    assert windows_app.launch_antigravity_via_suite(cfg) == 'starting'
+
+    # When launch fails while suite is reachable, _run_main should open the portal window before re-raising.
+    opened = []
+    monkeypatch.setattr(windows_app, '_probe_running_suite', lambda _cfg, timeout=1.0: (True, {'suite_version': '0.11.1'}))
+    monkeypatch.setattr(windows_app, 'launch_antigravity_via_suite', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('代理不可用')))
+    monkeypatch.setattr(windows_app, 'open_portal_window', lambda url, data_dir=None, prefer_app_window=True: opened.append(url))
+    monkeypatch.setattr(windows_app, 'show_windows_message', lambda *a, **kw: True)
+    rc = windows_app.main(['--data-dir', str(tmp_path), '--launch-antigravity', '--no-tray', '--no-overlay', '--no-browser'])
+    assert rc == 1
+    assert opened == ['http://127.0.0.1:18888/?portal=1']
+
+
+def test_enforce_managed_launch_skips_when_binary_not_installed(tmp_path, monkeypatch):
+    import server as server_mod
+    from test_suite import FakeProcess
+
+    async def scenario():
+        cfg = config(tmp_path)
+        cfg['local_mode'] = True
+        cfg['enforce_managed_launch'] = True
+        sup = FakeSupervisor(port=45123)
+        sup.process = FakeProcess()
+        sup.current_proxy_url = None
+        sup.installed = lambda: False
+        app = create_app(cfg, supervisor=sup)
+        st = app['state']
+        node = st.proxies.add_proxy('NodeA', 'socks5', '127.0.0.1', 1080)
+        prof = st.profiles.create_profile('AccountA', node['id'], 'a@example.com')
+        st.active = prof['id']
+        st.engine_proxy_url = 'http://127.0.0.1:49999'
+
+        restarts = []
+        monkeypatch.setattr(server_mod, 'IS_WINDOWS', True)
+        monkeypatch.setattr(st, 'request_start', lambda *a, **kw: restarts.append(a))
+        await st.observe_runtime()
+        assert restarts == []
+
+    asyncio.run(scenario())
+
 
 
 
