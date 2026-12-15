@@ -8,7 +8,6 @@ import base64
 import ctypes
 import json
 import sys
-from ctypes import wintypes
 from pathlib import Path
 
 from platform_support.fs import atomic_write_bytes, unlink_with_retry
@@ -86,6 +85,8 @@ def encode_wincred_blob(raw_bytes):
 
 
 if IS_WINDOWS:
+    from ctypes import wintypes
+
     class _CREDENTIAL(ctypes.Structure):
         _fields_ = [
             ('Flags', wintypes.DWORD),

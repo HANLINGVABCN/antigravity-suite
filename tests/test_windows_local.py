@@ -754,6 +754,7 @@ def test_sync_windows_profile_files_clears_scope_and_syncs_onboarding_email(tmp_
 
 def test_windows_credential_manager_switching_repair_and_logout(tmp_path, monkeypatch):
     import json
+    import os
     import account_storage
     from config import atomic_json
     from platform_support import win_cred
@@ -804,7 +805,7 @@ def test_windows_credential_manager_switching_repair_and_logout(tmp_path, monkey
         spec = dict(
             home=str(home),
             config_dir=str(cfg_dir),
-            uid=0,
+            uid=os.getuid() if hasattr(os, 'getuid') else 0,
             binary=str(tmp_path / 'Antigravity.exe'),
             display='',
             session_env={},
