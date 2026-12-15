@@ -74,6 +74,7 @@ class SuiteState:
         self.last_switch=0
         self._last_enforce_at=0
         self.on_notify=None
+        self.on_window_action=None
         self.pending_imports={}
         self.auth_lock=asyncio.Lock();self.pending_mfa={};self.security_attempts={}
         self.password_semaphore=asyncio.Semaphore(2);self.detection_lock=asyncio.Lock()
@@ -948,6 +949,17 @@ async def api(request):
         if proc and proc.poll() is None and getattr(proc,'pid',None):
             focused=await asyncio.to_thread(focus_process_window,proc.pid)
         return ok(focused=focused,running=bool(proc and proc.poll() is None))
+    if path=='system/window' and method=='POST':
+        action=d.get('action','show')
+        if action not in ('show','hide'):raise ValueError('不支持的窗口操作')
+        target_path=d.get('path')
+        if target_path is not None:
+            if not isinstance(target_path,str) or not target_path.startswith('/') or target_path.startswith('//'):
+                raise ValueError('窗口路径必须为站内相对路径')
+        handled=False
+        if callable(s.on_window_action):
+            handled=bool(await asyncio.to_thread(s.on_window_action,action,target_path))
+        return ok(handled=handled,action=action)
     if path=='system/windows-guard':
         if not IS_WINDOWS:raise ValueError('该设置仅支持 Windows 本地模式')
         from platform_support.win_shortcuts import restore_shortcuts, shortcut_status, takeover_shortcuts

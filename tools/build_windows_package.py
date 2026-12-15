@@ -60,6 +60,7 @@ HIDDEN_IMPORTS = [
     'update_worker',
     'windows_app',
     'windows_overlay',
+    'windows_portal_window',
     'platform_support',
     'platform_support.fs',
     'platform_support.paths',
@@ -67,6 +68,11 @@ HIDDEN_IMPORTS = [
     'platform_support.win_shortcuts',
     'pystray._win32',
     'PIL._tkinter_finder',
+    'clr',
+    'pythonnet',
+    'webview',
+    'webview.platforms.winforms',
+    'webview.platforms.edgechromium',
     'python_socks.async_.asyncio',
     'python_socks.async_.asyncio.v2',
     'qrcode.image.svg',
@@ -117,6 +123,9 @@ def build_pyinstaller_command(repo_root, dist_dir, work_dir, icon_path, onedir=T
         '--add-data', f'{repo_root / "VERSION"}{sep}.',
         '--collect-submodules', 'aiohttp',
         '--collect-submodules', 'python_socks',
+        '--collect-all', 'webview',
+        '--collect-all', 'pythonnet',
+        '--collect-all', 'clr_loader',
     ]
     for mod in HIDDEN_IMPORTS:
         cmd.extend(['--hidden-import', mod])
@@ -237,7 +246,17 @@ def smoke_test_executable(exe_path):
             )
             if repair.returncode != 0:
                 raise RuntimeError(f'Smoke test failed: --repair-permissions exited {repair.returncode}')
-            print(f'Smoke test passed: {exe_path.name} served v{status_data.get("suite_version")} on port {port}')
+            # Verify embedded WebView2 + pythonnet/clr bundle loads cleanly inside frozen exe.
+            wv = subprocess.run(
+                [str(exe_path), '--check-webview'],
+                capture_output=True, text=True, timeout=20,
+            )
+            if wv.returncode != 0:
+                raise RuntimeError(
+                    f'Smoke test failed: --check-webview exited {wv.returncode} '
+                    f'stdout={wv.stdout!r} stderr={wv.stderr!r}'
+                )
+            print(f'Smoke test passed: {exe_path.name} served v{status_data.get("suite_version")} on port {port} (webview={wv.stdout.strip()})')
         finally:
             if proc.poll() is None:
                 proc.terminate()
