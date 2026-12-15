@@ -1,0 +1,849 @@
+"""Cloud Code quota lookup and minimal-token cycle warmup for Antigravity profiles.
+
+All upstream requests (OAuth token refresh, loadCodeAssist, retrieveUserQuotaSummary,
+fetchAvailableModels, and minimal-token generateContent warmup) are routed strictly
+through each profile's bound OutboundProxy so account IP isolation is preserved.
+"""
+import asyncio
+import datetime
+import hashlib
+import json
+import mmap
+import platform
+import re
+import struct
+import sys
+import time
+import uuid
+from functools import lru_cache
+from pathlib import Path
+
+import aiohttp
+
+from account_storage import archive_bytes, parse_token_bytes, read_working_bytes, write_bytes
+from config import atomic_json
+from oauth_registration import resolve_registration
+from outbound_proxy import OutboundProxy
+
+BASELINE_HUB_VERSION = '2.34.0'
+BASELINE_HUB_CL = '1026637980'
+
+LOAD_CODE_ASSIST_ENDPOINTS = (
+    'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
+    'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist',
+    'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
+)
+
+# Strictly Daily -> Sandbox for quota & warmup (Prod returns inverted Gemini quotas).
+QUOTA_SUMMARY_ENDPOINTS = (
+    'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+    'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary',
+)
+AVAILABLE_MODELS_ENDPOINTS = (
+    'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
+    'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels',
+)
+WARMUP_BASE_URLS = (
+    'https://daily-cloudcode-pa.googleapis.com/v1internal',
+    'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal',
+)
+
+FALLBACK_WARMUP_MODELS = {
+    'gemini': 'gemini-3.8-flash-low',
+    'claude': 'claude-sonnet-4-6',
+}
+
+_CHANGELIST_RE = re.compile(rb'changelist\s+(\d{7,12})')
+_SEMVER_RE = re.compile(r'^\d+\.\d+\.\d+$')
+_CL_RE = re.compile(r'^\d{7,12}$')
+
+
+def _platform_arch():
+    os_type = 'windows' if sys.platform == 'win32' else 'darwin' if sys.platform == 'darwin' else 'linux'
+    machine = platform.machine().lower()
+    arch = 'arm64' if machine in ('arm64', 'aarch64') else 'amd64'
+    return os_type, arch
+
+
+@lru_cache(maxsize=4)
+def _extract_asar_version(asar_path, size, mtime_ns):
+    """Read package.json version directly from app.asar header without loading the full archive."""
+    if not 32 < size < 2 * 1024 * 1024 * 1024:
+        return None
+    try:
+        with Path(asar_path).open('rb') as stream:
+            prefix = stream.read(16)
+            if len(prefix) < 16:
+                return None
+            header_size = struct.unpack('<I', prefix[12:16])[0]
+            if not 2 <= header_size <= 16 * 1024 * 1024:
+                return None
+            header_raw = stream.read(header_size)
+            header = json.loads(header_raw.decode('utf-8'))
+            pkg_entry = (header.get('files') or {}).get('package.json')
+            if not isinstance(pkg_entry, dict) or pkg_entry.get('unpacked'):
+                return None
+            offset = int(pkg_entry.get('offset', -1))
+            length = int(pkg_entry.get('size', -1))
+            if offset < 0 or not 0 < length <= 256 * 1024:
+                return None
+            # Pickle data offset: 8 + unpack('<I', prefix[4:8])
+            data_base = 8 + struct.unpack('<I', prefix[4:8])[0]
+            stream.seek(data_base + offset)
+            pkg = json.loads(stream.read(length).decode('utf-8'))
+            ver = str(pkg.get('version') or '').strip()
+            return ver if _SEMVER_RE.match(ver) else None
+    except (OSError, ValueError, KeyError, struct.error):
+        return None
+
+
+@lru_cache(maxsize=4)
+def _extract_binary_cl(binary_path, size, mtime_ns):
+    """Extract embedded Google Piper changelist number from language_server binary via mmap."""
+    if not 0 < size < 1024 * 1024 * 1024:
+        return None
+    try:
+        with Path(binary_path).open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            match = _CHANGELIST_RE.search(data)
+            if match:
+                return match.group(1).decode('ascii')
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def resolve_hub_user_agent(cfg=None):
+    """Build an authentic Antigravity Hub User-Agent matched to the installed client (or baseline)."""
+    cfg = cfg or {}
+    os_type, arch = _platform_arch()
+
+    custom_ver = str(cfg.get('hub_version') or '').strip()
+    custom_cl = str(cfg.get('hub_cl') or '').strip()
+    if _SEMVER_RE.match(custom_ver) and _CL_RE.match(custom_cl):
+        return f'antigravity/hub/{custom_ver} (aidev_client; os_type={os_type}; arch={arch}; cl={custom_cl})'
+
+    binary = cfg.get('antigravity_bin')
+    if binary:
+        root = Path(binary).parent
+        asar = root / 'resources' / 'app.asar'
+        local_ver = None
+        if asar.is_file():
+            try:
+                st = asar.stat()
+                local_ver = _extract_asar_version(str(asar.resolve()), st.st_size, st.st_mtime_ns)
+            except OSError:
+                local_ver = None
+        local_cl = None
+        if local_ver:
+            for name in (
+                'resources/bin/language_server.exe',
+                'resources/bin/language_server',
+                'resources/bin/language_server_linux_x64',
+                'resources/bin/language_server_linux_arm',
+            ):
+                ls_path = root / name
+                if not ls_path.is_file():
+                    continue
+                try:
+                    st = ls_path.stat()
+                    local_cl = _extract_binary_cl(str(ls_path.resolve()), st.st_size, st.st_mtime_ns)
+                    if local_cl:
+                        break
+                except OSError:
+                    continue
+        if local_ver and local_cl:
+            return f'antigravity/hub/{local_ver} (aidev_client; os_type={os_type}; arch={arch}; cl={local_cl})'
+
+    return f'antigravity/hub/{BASELINE_HUB_VERSION} (aidev_client; os_type={os_type}; arch={arch}; cl={BASELINE_HUB_CL})'
+
+
+def resolve_account_fingerprint(email):
+    """Match official consumer (antigravity) vs enterprise/GCP (jetski) identity."""
+    clean = str(email or '').strip().lower()
+    if clean and '@' in clean and not (clean.endswith('@gmail.com') or clean.endswith('@googlemail.com')):
+        return 'jetski', 'JETSKI'
+    return 'antigravity', 'ANTIGRAVITY'
+
+
+def normalize_subscription_tier(raw_tier):
+    text = str(raw_tier or '').strip().lower()
+    if not text:
+        return 'FREE'
+    if 'ultra' in text:
+        return 'ULTRA'
+    if 'pro' in text:
+        return 'PRO'
+    if 'plus' in text:
+        return 'PLUS'
+    if 'enterprise' in text or 'business' in text or 'standard' in text:
+        return 'PRO'
+    if 'free' in text:
+        return 'FREE'
+    return text.upper()[:24]
+
+
+def classify_model_group(model_id, display_name=''):
+    text = f'{model_id} {display_name}'.lower()
+    if any(k in text for k in ('claude', 'anthropic', 'gpt', 'openai', '3p')):
+        return 'claude'
+    if 'gemini' in text or 'argon' in text:
+        return 'gemini'
+    return 'other'
+
+
+def _extract_project_id(value):
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, dict):
+        for key in ('id', 'projectId', 'project_id', 'name'):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return None
+
+
+def _is_validation_challenge(body_text):
+    low = str(body_text or '').lower()
+    return any(k in low for k in (
+        'validation_required', 'validation_url', 'verify your account', 'further action is required',
+    ))
+
+
+def _is_tos_or_banned(body_text):
+    low = str(body_text or '').lower()
+    return any(k in low for k in (
+        'tos_violation', 'terms of service', 'account has been suspended', 'account_suspended',
+        'permanently disabled', 'ineligible',
+    ))
+
+
+def _parse_iso_future(iso_str):
+    if not iso_str or not isinstance(iso_str, str):
+        return False
+    try:
+        dt = datetime.datetime.fromisoformat(iso_str.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp() > time.time() + 15
+    except ValueError:
+        return False
+
+
+def _format_bucket_label(group_key, group_display, bucket_id, bucket_display, window):
+    win = str(window or '').lower()
+    bid = str(bucket_id or '').lower()
+    bdisp = str(bucket_display or '').lower()
+    gdisp = str(group_display or '').lower()
+
+    if 'argon' in gdisp or 'argon' in bid or 'argon' in bdisp:
+        prefix = 'Argon'
+    elif group_key == 'gemini':
+        prefix = 'Gemini'
+    elif group_key == 'claude':
+        prefix = 'Claude/GPT'
+    else:
+        prefix = (group_display or bucket_display or '模型').strip()[:16]
+
+    if 'week' in win or 'week' in bid or 'week' in bdisp:
+        return f'{prefix} 周配额', 'weekly'
+    if '5h' in win or 'five' in bdisp or '5h' in bid or 'short' in win:
+        return f'{prefix} 5H', '5h'
+    if 'day' in win or 'daily' in bid or '24h' in win:
+        return f'{prefix} 日配额', 'daily'
+    return f'{prefix} 配额', (win or 'other')
+
+
+def _is_retired_or_non_text_model(model_id, info):
+    low = str(model_id or '').lower()
+    if any(k in low for k in ('image', 'imagen', 'veo', 'audio', 'tts', 'embedding', 'whisper', 'lyria', 'video')):
+        return True
+    if isinstance(info, dict):
+        if info.get('isInternal') is True or info.get('deprecated') is True:
+            return True
+    return False
+
+
+def pick_warmup_models(models_list):
+    """Select the lightest live text model per quota group (gemini / claude) for minimal-token warmup."""
+    by_group = {}
+    for item in models_list or []:
+        mid = str(item.get('id') or '').strip()
+        if not mid or _is_retired_or_non_text_model(mid, item):
+            continue
+        grp = item.get('group') or classify_model_group(mid, item.get('display_name', ''))
+        if grp not in ('gemini', 'claude'):
+            continue
+        by_group.setdefault(grp, []).append(item)
+
+    chosen = {}
+    if 'gemini' in by_group:
+        def _gemini_rank(m):
+            low = m['id'].lower()
+            is_low = 'low' in low
+            is_lite = 'lite' in low
+            is_flash = 'flash' in low
+            is_rec = bool(m.get('recommended'))
+            # Prefer lightweight flash models that are officially recommended and share the Gemini quota bucket.
+            return (not is_rec, not is_flash, not (is_low or is_lite), low)
+
+        chosen['gemini'] = sorted(by_group['gemini'], key=_gemini_rank)[0]['id']
+
+    if 'claude' in by_group:
+        def _claude_rank(m):
+            low = m['id'].lower()
+            is_haiku = 'haiku' in low
+            is_sonnet = 'sonnet' in low
+            is_claude = 'claude' in low
+            is_rec = bool(m.get('recommended'))
+            return (not is_rec, not is_claude, not (is_haiku or is_sonnet), low)
+
+        chosen['claude'] = sorted(by_group['claude'], key=_claude_rank)[0]['id']
+
+    return chosen
+
+
+def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', project_id=None):
+    """Normalize retrieveUserQuotaSummary + fetchAvailableModels into a unified UI-ready structure."""
+    official_ids = set()
+    if isinstance(models_json, dict):
+        for sort in models_json.get('agentModelSorts') or []:
+            for grp in (sort or {}).get('groups') or []:
+                for mid in (grp or {}).get('modelIds') or []:
+                    if isinstance(mid, str) and mid.strip():
+                        official_ids.add(mid.strip().lower())
+        for ids in (models_json.get('tieredModelIds') or {}).values():
+            if isinstance(ids, list):
+                for mid in ids:
+                    if isinstance(mid, str) and mid.strip():
+                        official_ids.add(mid.strip().lower())
+
+    models = []
+    raw_models = models_json.get('models') if isinstance(models_json, dict) else None
+    if isinstance(raw_models, dict):
+        for key, info in raw_models.items():
+            if not isinstance(info, dict):
+                continue
+            model_id = str(info.get('model') or key or '').strip()
+            if not model_id or _is_retired_or_non_text_model(model_id, info):
+                continue
+            qinfo = info.get('quotaInfo') if isinstance(info.get('quotaInfo'), dict) else {}
+            frac = qinfo.get('remainingFraction')
+            pct = None
+            if isinstance(frac, (int, float)):
+                pct = max(0, min(100, int(round(float(frac) * 100.0))))
+            elif qinfo.get('resetTime'):
+                pct = 0
+            rec = bool(info.get('recommended')) or (model_id.lower() in official_ids) or (key.lower() in official_ids)
+            if official_ids and not rec:
+                continue
+            display_name = str(info.get('displayName') or model_id).strip()
+            grp = classify_model_group(model_id, display_name)
+            models.append({
+                'id': model_id,
+                'display_name': display_name,
+                'group': grp,
+                'percentage': 100 if pct is None else pct,
+                'reset_time': str(qinfo.get('resetTime') or ''),
+                'recommended': rec,
+            })
+    models.sort(key=lambda m: (0 if m['group'] == 'gemini' else 1 if m['group'] == 'claude' else 2, not m['recommended'], m['id']))
+
+    buckets = []
+    raw_groups = summary_json.get('groups') if isinstance(summary_json, dict) else None
+    if isinstance(raw_groups, list):
+        for grp in raw_groups:
+            if not isinstance(grp, dict):
+                continue
+            g_display = str(grp.get('displayName') or '').strip()
+            g_desc = str(grp.get('description') or '').strip()
+            g_key = classify_model_group(g_display, g_desc)
+            for b in grp.get('buckets') or []:
+                if not isinstance(b, dict):
+                    continue
+                bid = str(b.get('bucketId') or '').strip()
+                b_display = str(b.get('displayName') or '').strip()
+                raw_win = str(b.get('window') or b.get('refreshWindowLabel') or '').strip()
+                frac = b.get('remainingFraction')
+                if isinstance(frac, (int, float)):
+                    pct = max(0, min(100, int(round(float(frac) * 100.0))))
+                else:
+                    pct = 0 if b.get('disabled') else 100
+                reset_time = str(b.get('resetTime') or '').strip()
+                label, norm_win = _format_bucket_label(g_key, g_display, bid, b_display, raw_win)
+                bucket_group = g_key if g_key in ('gemini', 'claude') else classify_model_group(bid, b_display)
+                needs_warmup = bool(pct >= 100 and not _parse_iso_future(reset_time) and not b.get('disabled'))
+                buckets.append({
+                    'id': bid or f'{bucket_group}-{norm_win}',
+                    'group': bucket_group,
+                    'group_label': g_display or bucket_group.title(),
+                    'label': label,
+                    'window': norm_win,
+                    'percentage': pct,
+                    'reset_time': reset_time,
+                    'disabled': bool(b.get('disabled')),
+                    'needs_warmup': needs_warmup,
+                })
+
+    # Fallback: if retrieveUserQuotaSummary wasn't populated, derive summary bars from fetchAvailableModels.
+    if not buckets and models:
+        for grp, label in (('gemini', 'Gemini 额度'), ('claude', 'Claude/GPT 额度')):
+            grp_models = [m for m in models if m['group'] == grp]
+            if not grp_models:
+                continue
+            worst = min(grp_models, key=lambda m: (m['percentage'], m['reset_time'] == ''))
+            pct = worst['percentage']
+            reset_time = worst['reset_time']
+            buckets.append({
+                'id': f'{grp}-models',
+                'group': grp,
+                'group_label': 'Gemini' if grp == 'gemini' else 'Claude/GPT',
+                'label': label,
+                'window': '5h',
+                'percentage': pct,
+                'reset_time': reset_time,
+                'disabled': False,
+                'needs_warmup': bool(pct >= 100 and not _parse_iso_future(reset_time)),
+            })
+
+    # Stable ordering: Gemini (5h then weekly) -> Claude/GPT (5h then weekly) -> other.
+    win_rank = {'5h': 0, 'daily': 1, 'weekly': 2, 'other': 3}
+    grp_rank = {'gemini': 0, 'claude': 1, 'other': 2}
+    buckets.sort(key=lambda b: (grp_rank.get(b['group'], 2), win_rank.get(b['window'], 3), b['id']))
+
+    warmup_models = pick_warmup_models(models)
+    return {
+        'status': 'ready',
+        'tier': normalize_subscription_tier(tier or raw_tier),
+        'raw_tier': str(raw_tier or ''),
+        'project_id': project_id or '',
+        'fetched_at': time.time(),
+        'buckets': buckets,
+        'models': models[:24],
+        'warmup_models': warmup_models,
+        'forbidden': False,
+        'validation_required': False,
+        'error': '',
+    }
+
+
+def _load_profile_token(state, p_id):
+    profile = state.profiles.get_profile(p_id)
+    if not profile:
+        raise ValueError('档案不存在')
+    raw = None
+    if p_id == state.active or state.profiles.native_runtime.spec_for(p_id) or state.profiles.bound_profile == p_id:
+        home = state.profiles.home_for(p_id)
+        working = read_working_bytes(home)
+        meta = parse_token_bytes(working)
+        if meta and state.profiles.account_matches(p_id, meta):
+            raw = working
+    if raw is None:
+        raw = archive_bytes(state.profiles, p_id)
+    if not raw:
+        raise ValueError('该配置尚未保存登录凭据，请先登录或导入账号')
+    try:
+        stored = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError('登录凭据格式无效，请重新授权') from exc
+    if not isinstance(stored, dict):
+        raise ValueError('登录凭据格式无效，请重新授权')
+    return profile, stored
+
+
+def _token_needs_refresh(stored):
+    tok = stored.get('token') if isinstance(stored.get('token'), dict) else {}
+    access = tok.get('access_token')
+    if not isinstance(access, str) or not access.strip():
+        return True
+    expiry = tok.get('expiry')
+    if not isinstance(expiry, str) or not expiry.strip():
+        return True
+    try:
+        dt = datetime.datetime.fromisoformat(expiry.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp() <= time.time() + 120
+    except ValueError:
+        return True
+
+
+async def _ensure_access_token(state, p_id, client, bridge_url):
+    profile, stored = _load_profile_token(state, p_id)
+    tok = stored.setdefault('token', {})
+    email = str(stored.get('id_token_email') or profile.get('email') or '').strip()
+    if email == '未登录':
+        email = ''
+    project_id = _extract_project_id(stored.get('project_id') or tok.get('project_id') or profile.get('project_id'))
+
+    if not _token_needs_refresh(stored):
+        return tok['access_token'], email, project_id, stored
+
+    refresh = tok.get('refresh_token')
+    if not isinstance(refresh, str) or not refresh.strip():
+        raise ValueError('该配置缺少可续期的刷新令牌，请重新授权')
+
+    client_id, client_secret = await asyncio.to_thread(resolve_registration, state.cfg)
+    params = {
+        'client_id': client_id,
+        'refresh_token': refresh,
+        'grant_type': 'refresh_token',
+    }
+    if client_secret:
+        params['client_secret'] = client_secret
+
+    async with client.post('https://oauth2.googleapis.com/token', data=params, proxy=bridge_url) as resp:
+        payload = await resp.json(content_type=None)
+        if resp.status != 200 or not isinstance(payload, dict) or not payload.get('access_token'):
+            err = payload.get('error_description') or payload.get('error') if isinstance(payload, dict) else resp.status
+            raise ValueError(f'Google 凭据续期失败（{err}）')
+
+    access_token = payload['access_token']
+    expires_in = int(payload.get('expires_in', 3599))
+    expiry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=expires_in)
+    tok['access_token'] = access_token
+    tok['expiry'] = expiry.isoformat().replace('+00:00', 'Z')
+    tok['expires_in'] = expires_in
+    async with state.lock:
+        if state.profiles.get_profile(p_id):
+            write_bytes(
+                state.profiles.profile_dir(p_id) / 'store/jetski-standalone-oauth-token',
+                json.dumps(stored, ensure_ascii=False, indent=2).encode('utf-8'),
+            )
+    return access_token, email, project_id, stored
+
+
+async def _post_json_endpoints(client, bridge_url, endpoints, access_token, user_agent, body):
+    """Try candidate Cloud Code endpoints in order; returns (status, data_or_text, endpoint)."""
+    headers = {
+        'Authorization': f'Bearer {access_token}',
+        'Content-Type': 'application/json',
+        'User-Agent': user_agent,
+    }
+    last_status = 0
+    last_text = ''
+    last_ep = endpoints[0]
+    for ep in endpoints:
+        last_ep = ep
+        try:
+            async with client.post(ep, json=body, headers=headers, proxy=bridge_url) as resp:
+                last_status = resp.status
+                raw = await resp.text()
+                last_text = raw
+                if 200 <= resp.status < 300:
+                    try:
+                        return resp.status, json.loads(raw) if raw.strip() else {}, ep
+                    except ValueError:
+                        return resp.status, {'raw': raw}, ep
+                if resp.status == 403:
+                    return 403, raw, ep
+                if resp.status in (429, 500, 502, 503, 504):
+                    continue
+                return resp.status, raw, ep
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            last_text = str(exc)
+            continue
+    return last_status, last_text, last_ep
+
+
+async def _resolve_project_and_tier(client, bridge_url, access_token, user_agent, ide_type, fallback_project=None):
+    status, data, _ = await _post_json_endpoints(
+        client,
+        bridge_url,
+        LOAD_CODE_ASSIST_ENDPOINTS,
+        access_token,
+        user_agent,
+        {'metadata': {'ideType': ide_type}},
+    )
+    if status != 200 or not isinstance(data, dict):
+        return fallback_project, 'FREE', ''
+    project_id = _extract_project_id(data.get('cloudaicompanionProject')) or fallback_project
+    raw_tier = ''
+    for key in ('paidTier', 'currentTier'):
+        tier_obj = data.get(key)
+        if isinstance(tier_obj, dict):
+            raw_tier = str(tier_obj.get('id') or tier_obj.get('name') or '').strip()
+            if raw_tier:
+                break
+    if not raw_tier and isinstance(data.get('allowedTiers'), list):
+        for item in data['allowedTiers']:
+            if isinstance(item, dict) and (item.get('isDefault') or item.get('id') == 'free-tier'):
+                raw_tier = str(item.get('id') or item.get('name') or '').strip()
+                if raw_tier:
+                    break
+    return project_id, normalize_subscription_tier(raw_tier or 'free-tier'), raw_tier
+
+
+async def fetch_profile_quota(state, p_id):
+    """Fetch official tier, quota summary buckets (5h + weekly), and live available models."""
+    profile = state.profiles.get_profile(p_id)
+    if not profile:
+        raise ValueError('档案不存在')
+    proxy_url = state.proxy_url(profile)
+    if proxy_url:
+        probe = await asyncio.to_thread(state.proxies.test_proxy, profile['proxy_id'])
+        if not probe.get('ok'):
+            raise ValueError('绑定的代理节点不可用，已阻止查额度请求避免改走直连')
+
+    user_agent = await asyncio.to_thread(resolve_hub_user_agent, state.cfg)
+    async with OutboundProxy(proxy_url) as bridge, aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20, sock_connect=10), trust_env=False
+    ) as client:
+        access_token, email, stored_project, _ = await _ensure_access_token(state, p_id, client, bridge.url)
+        _, ide_type = resolve_account_fingerprint(email)
+        project_id, tier, raw_tier = await _resolve_project_and_tier(
+            client, bridge.url, access_token, user_agent, ide_type, fallback_project=stored_project
+        )
+
+        req_body = {'project': project_id} if project_id else {}
+        summary_status, summary_data, _ = await _post_json_endpoints(
+            client, bridge.url, QUOTA_SUMMARY_ENDPOINTS, access_token, user_agent, req_body
+        )
+        models_status, models_data, _ = await _post_json_endpoints(
+            client, bridge.url, AVAILABLE_MODELS_ENDPOINTS, access_token, user_agent, req_body
+        )
+
+    for st_code, payload in ((summary_status, summary_data), (models_status, models_data)):
+        if st_code == 403 and isinstance(payload, str):
+            is_val = _is_validation_challenge(payload)
+            if is_val or _is_tos_or_banned(payload) or (summary_status != 200 and models_status != 200):
+                return {
+                    'status': 'forbidden',
+                    'tier': tier,
+                    'raw_tier': raw_tier,
+                    'project_id': project_id or '',
+                    'fetched_at': time.time(),
+                    'buckets': [],
+                    'models': [],
+                    'warmup_models': {},
+                    'forbidden': True,
+                    'validation_required': is_val,
+                    'error': '账号触发 Google 安全验证（403）' if is_val else '账号无权访问配额接口（403 Forbidden）',
+                }
+
+    if summary_status != 200 and models_status != 200:
+        err_code = summary_status or models_status or '网络异常'
+        raise ValueError(f'查询配额失败（HTTP {err_code}），请检查代理节点与账号授权状态')
+
+    return parse_quota_payload(
+        summary_data if summary_status == 200 and isinstance(summary_data, dict) else {},
+        models_data if models_status == 200 and isinstance(models_data, dict) else {},
+        tier=tier,
+        raw_tier=raw_tier,
+        project_id=project_id,
+    )
+
+
+def _build_warmup_envelope(project_id, model_id, email, minimal_thinking=False):
+    session_id = f'warmup_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}'
+    conv_id = hashlib.sha256(session_id.encode()).hexdigest()[:16]
+    traj_id = uuid.uuid4().hex[:8]
+    request_id = f'agent/{conv_id}/{int(time.time() * 1000)}/{traj_id}/1'
+    ua_name, _ = resolve_account_fingerprint(email)
+
+    gen_cfg = {
+        'maxOutputTokens': 64 if minimal_thinking else 1,
+        'temperature': 0,
+    }
+    if minimal_thinking:
+        gen_cfg['thinkingConfig'] = {
+            'includeThoughts': True,
+            'thinkingLevel': 'LOW',
+        }
+
+    inner = {
+        'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}],
+        'systemInstruction': {
+            'role': 'user',
+            'parts': [{'text': 'You are Antigravity, a helpful assistant.'}],
+        },
+        'generationConfig': gen_cfg,
+        'sessionId': session_id,
+    }
+    envelope = {
+        'requestId': request_id,
+        'request': inner,
+        'model': model_id,
+        'userAgent': ua_name,
+    }
+    if project_id:
+        envelope['project'] = project_id
+    return envelope
+
+
+async def _send_single_warmup(client, bridge_url, access_token, user_agent, project_id, model_id, email):
+    started = time.monotonic()
+    headers = {
+        'Authorization': f'Bearer {access_token}',
+        'Content-Type': 'application/json',
+        'User-Agent': user_agent,
+    }
+
+    async def _attempt(minimal_thinking):
+        envelope = _build_warmup_envelope(project_id, model_id, email, minimal_thinking=minimal_thinking)
+        last_status = 0
+        last_text = ''
+        for base in WARMUP_BASE_URLS:
+            for suffix in (':streamGenerateContent?alt=sse', ':generateContent'):
+                url = base + suffix
+                try:
+                    async with client.post(url, json=envelope, headers=headers, proxy=bridge_url) as resp:
+                        last_status = resp.status
+                        body = await resp.text()
+                        last_text = body
+                        if 200 <= resp.status < 300:
+                            retired = any(k in body.lower() for k in (
+                                'no longer available', 'is retired', 'please switch to',
+                            ))
+                            if retired:
+                                return False, resp.status, '目标模型已下线'
+                            return True, resp.status, '已触发极少 Token 预热'
+                        if resp.status == 400:
+                            return False, 400, body[:300]
+                        if resp.status == 403:
+                            return False, 403, '账号受限或需安全验证（403）'
+                        if resp.status in (429, 500, 502, 503, 504):
+                            continue
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                    last_text = str(exc)
+                    continue
+        return False, last_status, (last_text[:200] or '上游请求失败')
+
+    ok, status, msg = await _attempt(minimal_thinking=False)
+    # Some thinking-mandatory models reject maxOutputTokens=1 with 400; retry once with minimal thinking budget.
+    if not ok and status == 400 and any(k in msg.lower() for k in ('thinking', 'maxoutputtokens', 'max_output_tokens', 'budget')):
+        ok, status, msg = await _attempt(minimal_thinking=True)
+
+    return {
+        'model': model_id,
+        'ok': ok,
+        'status': status,
+        'message': msg,
+        'duration_ms': int((time.monotonic() - started) * 1000),
+    }
+
+
+async def warmup_profile_quota(state, p_id, group='all', force=True):
+    """Send minimal-token (~1 token) request(s) to start/refresh the account's quota cycle, then re-fetch quota."""
+    if group not in ('all', 'gemini', 'claude'):
+        raise ValueError('预热分组仅支持 all、gemini 或 claude')
+    profile = state.profiles.get_profile(p_id)
+    if not profile:
+        raise ValueError('档案不存在')
+    proxy_url = state.proxy_url(profile)
+    if proxy_url:
+        probe = await asyncio.to_thread(state.proxies.test_proxy, profile['proxy_id'])
+        if not probe.get('ok'):
+            raise ValueError('绑定的代理节点不可用，已阻止预热请求避免改走直连')
+
+    # Ensure we have fresh model list & project_id so we never hit a retired model.
+    cached = state.quotas.get(p_id) if isinstance(getattr(state, 'quotas', None), dict) else None
+    if not cached or cached.get('status') != 'ready' or (time.time() - float(cached.get('fetched_at') or 0)) > 300:
+        cached = await fetch_profile_quota(state, p_id)
+    if cached.get('forbidden'):
+        raise ValueError(cached.get('error') or '账号受限（403），无法预热')
+
+    warmup_models = dict(cached.get('warmup_models') or {})
+    if not warmup_models:
+        warmup_models = dict(FALLBACK_WARMUP_MODELS)
+
+    wanted_groups = ['gemini', 'claude'] if group == 'all' else [group]
+    # In non-force mode (e.g. batch "一键预热"), prefer groups whose 5h cycle hasn't started yet.
+    buckets = cached.get('buckets') or []
+    idle_groups = {
+        b.get('group')
+        for b in buckets
+        if b.get('window') == '5h' and b.get('needs_warmup')
+    }
+    target_groups = [g for g in wanted_groups if g in warmup_models]
+    if not force and idle_groups:
+        filtered = [g for g in target_groups if g in idle_groups]
+        if filtered:
+            target_groups = filtered
+    elif not force and buckets and not idle_groups:
+        # All 5h buckets are already ticking; skip unnecessary token spend in batch mode.
+        refreshed = dict(cached)
+        refreshed['last_warmup'] = {
+            'at': time.time(),
+            'ok': True,
+            'skipped': True,
+            'summary': '所有模型组周期已在计时中，已跳过重复预热',
+            'results': [],
+        }
+        return refreshed
+
+    if not target_groups:
+        target_groups = [g for g in wanted_groups if g in FALLBACK_WARMUP_MODELS]
+
+    user_agent = await asyncio.to_thread(resolve_hub_user_agent, state.cfg)
+    results = []
+    async with OutboundProxy(proxy_url) as bridge, aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=25, sock_connect=10), trust_env=False
+    ) as client:
+        access_token, email, stored_project, _ = await _ensure_access_token(state, p_id, client, bridge.url)
+        project_id = cached.get('project_id') or stored_project
+        if not project_id:
+            _, ide_type = resolve_account_fingerprint(email)
+            project_id, _, _ = await _resolve_project_and_tier(
+                client, bridge.url, access_token, user_agent, ide_type, fallback_project=stored_project
+            )
+        for grp in target_groups:
+            model_id = warmup_models.get(grp) or FALLBACK_WARMUP_MODELS[grp]
+            res = await _send_single_warmup(
+                client, bridge.url, access_token, user_agent, project_id, model_id, email
+            )
+            res['group'] = grp
+            results.append(res)
+
+    ok_count = sum(1 for r in results if r['ok'])
+    parts = [f"{('Gemini' if r['group'] == 'gemini' else 'Claude/GPT')} {'✓' if r['ok'] else '✗'}" for r in results]
+    summary_text = (
+        f"极少 Token 预热完成（{', '.join(parts)}），额度周期已刷新"
+        if ok_count == len(results) and results
+        else f"预热部分完成（{', '.join(parts)}）" if ok_count > 0
+        else f"预热失败（{results[0]['message'] if results else '无可用模型'}）"
+    )
+
+    # Re-fetch quota immediately so the newly triggered reset countdown appears right away.
+    try:
+        updated = await fetch_profile_quota(state, p_id)
+    except Exception:
+        updated = dict(cached)
+    updated['last_warmup'] = {
+        'at': time.time(),
+        'ok': ok_count > 0,
+        'skipped': False,
+        'summary': summary_text,
+        'results': results,
+    }
+    return updated
+
+
+def load_quota_cache(data_dir):
+    path = Path(data_dir) / 'quota-cache.json'
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_quota_cache(data_dir, quotas):
+    """Persist only non-secret quota summaries (percentages, reset times, tier, warmup status)."""
+    cleaned = {}
+    for pid, item in (quotas or {}).items():
+        if not isinstance(item, dict):
+            continue
+        if item.get('status') in ('loading', 'warming'):
+            continue
+        cleaned[pid] = {
+            k: item[k]
+            for k in (
+                'status', 'tier', 'raw_tier', 'project_id', 'fetched_at',
+                'buckets', 'models', 'warmup_models', 'forbidden',
+                'validation_required', 'error', 'last_warmup',
+            )
+            if k in item
+        }
+    atomic_json(Path(data_dir) / 'quota-cache.json', cleaned)

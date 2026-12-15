@@ -47,6 +47,7 @@ HIDDEN_IMPORTS = [
     'process_tracking',
     'profile_manager',
     'proxy_manager',
+    'quota_service',
     'restart_worker',
     'security_api',
     'server',

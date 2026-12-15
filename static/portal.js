@@ -51,6 +51,69 @@ let currentStatus = null;
             const elapsed=result.status==='checking'&&result.started_at?'已用 '+Math.max(0,Math.floor(Date.now()/1000-result.started_at))+' 秒':stamp;
             return `<div class="diag ${result.status}"><div class="diag-head"><strong>${label}</strong><small>${escapeHtml(elapsed)}</small></div><div>${escapeHtml(result.reason)}</div></div>`;
         }
+        function tierBadgeMarkup(profile) {
+            const q = currentStatus.quotas?.[profile.id];
+            const tier = q?.tier;
+            if (!tier) return '';
+            const cls = tier === 'ULTRA' ? 'tier-ultra' : tier === 'PRO' ? 'tier-pro' : tier === 'PLUS' ? 'tier-plus' : 'tier-free';
+            return `<span class="tag-tier ${cls}">${escapeHtml(tier)}</span>`;
+        }
+        function formatQuotaCountdown(isoTime, pct, needsWarmup) {
+            if (!isoTime) {
+                return needsWarmup || pct >= 100 ? { text: '未计时 · 可预热', idle: true } : { text: 'N/A', idle: false };
+            }
+            const targetMs = Date.parse(isoTime);
+            if (!Number.isFinite(targetMs)) return { text: 'N/A', idle: false };
+            const diffSec = Math.floor((targetMs - Date.now()) / 1000);
+            if (diffSec <= 0) return { text: '已重置', idle: true };
+            const days = Math.floor(diffSec / 86400);
+            const hours = Math.floor((diffSec % 86400) / 3600);
+            const mins = Math.floor((diffSec % 3600) / 60);
+            if (days > 0) return { text: `⏱ ${days}d ${hours}h`, idle: false };
+            if (hours > 0) return { text: `⏱ ${hours}h ${mins}m`, idle: false };
+            return { text: `⏱ ${Math.max(1, mins)}m`, idle: false };
+        }
+        function quotaMarkup(profile) {
+            const q = currentStatus.quotas?.[profile.id];
+            if (!q) return '';
+            const busy = q.status === 'loading' || q.status === 'warming';
+            const statusText = q.status === 'warming'
+                ? '🔥 正在发送极少 Token 预热并刷新额度…'
+                : q.status === 'loading'
+                    ? '⏳ 正在通过绑定网络查询实时额度…'
+                    : q.fetched_at
+                        ? '更新于 ' + new Date(q.fetched_at * 1000).toLocaleTimeString()
+                        : '';
+            const buckets = Array.isArray(q.buckets) ? q.buckets : [];
+            const gridHtml = buckets.length > 0 ? `<div class="quota-grid">${buckets.map(b => {
+                const pct = Math.max(0, Math.min(100, Number(b.percentage ?? 0)));
+                const level = pct < 20 ? 'low' : pct < 50 ? 'mid' : 'high';
+                const cd = formatQuotaCountdown(b.reset_time, pct, b.needs_warmup);
+                const canWarmGroup = b.window === '5h' && (b.group === 'gemini' || b.group === 'claude');
+                const miniWarm = canWarmGroup
+                    ? `<button type="button" class="quota-mini-btn" onclick="warmupProfile('${profile.id}','${b.group}')" title="仅向 ${escapeHtml(b.label)} 发送极少 Token 预热以刷新周期" ${busy ? 'disabled' : ''}>预热</button>`
+                    : '';
+                return `<div class="quota-item">
+                    <div class="quota-row">
+                        <span class="quota-label">${escapeHtml(b.label || b.id)}</span>
+                        <span class="quota-right">
+                            <span class="quota-reset ${cd.idle ? 'idle' : ''}">${escapeHtml(cd.text)}</span>
+                            <span class="quota-pct ${level}">${pct}%</span>
+                            ${miniWarm}
+                        </span>
+                    </div>
+                    <div class="quota-bar"><div class="quota-fill ${level}" style="width:${pct}%"></div></div>
+                </div>`;
+            }).join('')}</div>` : '';
+            const errHtml = q.error ? `<div class="quota-error">${escapeHtml(q.error)}</div>` : '';
+            const warmupNote = q.last_warmup?.summary
+                ? `<div class="quota-foot"><span class="quota-warmup-note ${q.last_warmup.ok ? 'ok' : 'fail'}">🔥 ${escapeHtml(q.last_warmup.summary)}</span><small>${q.last_warmup.at ? escapeHtml(new Date(q.last_warmup.at * 1000).toLocaleTimeString()) : ''}</small></div>`
+                : '';
+            return `<div class="quota-box ${escapeHtml(q.status || 'ready')}">
+                <div class="quota-head"><strong>📊 模型配额</strong><small>${escapeHtml(statusText)}</small></div>
+                ${gridHtml}${errHtml}${warmupNote}
+            </div>`;
+        }
         function showSummary() {
             SuiteCoreToggle.render(currentStatus,coreStatus);
             const notice = document.getElementById("google-auth-notice");
@@ -97,6 +160,22 @@ let currentStatus = null;
         }
         async function detectProfile(id) {
             await fetch("/__suite/api/profiles/detect", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({profile_id:id})});
+            await fetchStatus();
+        }
+        async function refreshProfileQuota(id) {
+            await fetch("/__suite/api/profiles/quota", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({profile_id:id})});
+            await fetchStatus();
+        }
+        async function refreshAllQuotas() {
+            await fetch("/__suite/api/profiles/quota", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({all:true})});
+            await fetchStatus();
+        }
+        async function warmupProfile(id, group = 'all') {
+            await fetch("/__suite/api/profiles/warmup", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({profile_id:id,group,force:true})});
+            await fetchStatus();
+        }
+        async function warmupAllProfiles() {
+            await fetch("/__suite/api/profiles/warmup", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({all:true,group:'all',force:false})});
             await fetchStatus();
         }
 
@@ -228,6 +307,10 @@ let currentStatus = null;
                     const isStarting = currentStatus.starting_profile_id === p.id || localStartingId === p.id;
                     const ready = isCur && currentStatus.antigravity_ready && !isStarting;
                     const detecting = currentStatus.diagnostics?.[p.id]?.status === 'checking';
+                    const quotaState = currentStatus.quotas?.[p.id]?.status;
+                    const quotaLoading = quotaState === 'loading';
+                    const quotaWarming = quotaState === 'warming';
+                    const quotaBusy = quotaLoading || quotaWarming;
                     const isDef = currentStatus.default_profile_id === p.id;
                     const boundProxy = (currentStatus.proxies || []).find(px => px.id === p.proxy_id);
                     const launchLabel = isStarting ? '启动中…' : isCur ? '启动' : '切换并启动';
@@ -248,6 +331,7 @@ let currentStatus = null;
                         <div class="card-head">
                             <div class="card-title">
                                 ${escapeHtml(p.name)}
+                                ${tierBadgeMarkup(p)}
                                 ${statePill}
                                 ${isDef ? '<span class="tag-default">开机默认</span>' : ''}
                             </div>
@@ -259,9 +343,12 @@ let currentStatus = null;
                             <span>🛡️ 绑定网络: <b>${boundProxy ? escapeHtml(boundProxy.name) : '本机直连'}</b></span>
                             <span>🕒 上次活跃: ${escapeHtml(p.last_used_at || p.created_at)}</span>
                         </div>
+                        ${quotaMarkup(p)}
                         ${diagnosticMarkup(p)}
                         <div class="card-actions">
                             ${primaryActions}
+                            <button class="btn btn-secondary" data-quota-id="${p.id}" onclick="refreshProfileQuota('${p.id}')" ${quotaBusy ? 'disabled' : ''}>${quotaLoading ? '查询中…' : '📊 查额度'}</button>
+                            <button class="btn btn-warmup" data-warmup-id="${p.id}" onclick="warmupProfile('${p.id}')" title="发送极少 Token 请求启动/刷新该账号的额度重置周期（走该账号绑定代理）" ${quotaBusy ? 'disabled' : ''}>${quotaWarming ? '预热中…' : '🔥 预热周期'}</button>
                             <button class="btn btn-secondary" onclick="detectProfile('${p.id}')" ${detecting ? 'disabled' : ''}>${detecting ? '检测中…' : '检测'}</button>
                             <button class="btn btn-secondary" onclick="openEditModal('${p.id}')">📝 详情与编辑</button>
                             <button class="btn btn-secondary" onclick="toggleDefault('${p.id}')">${isDef ? '取消默认' : '⭐️ 设为开机默认'}</button>

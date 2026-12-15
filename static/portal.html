@@ -46,6 +46,8 @@
                 </div>
                 <div style="display:flex; gap:8px;">
                     <button class="btn btn-primary" onclick="openOAuthModal()">+ 登录 Google 账号</button>
+                    <button class="btn btn-secondary" id="btn-refresh-all-quotas" onclick="refreshAllQuotas()">📊 刷新全部额度</button>
+                    <button class="btn btn-warmup" id="btn-warmup-all" onclick="warmupAllProfiles()" title="仅对尚未开始计时的 5H 周期发送 1 个极少 Token 请求以提前启动周期（严格走各账号绑定代理）">🔥 一键预热</button>
                     <button class="btn btn-secondary" onclick="openCreateModal()">+ 空配置</button>
                     <button class="btn btn-secondary" onclick="openImportSources()">📥 导入</button>
                     <input type="file" id="import-file-input" style="display:none;" onchange="handleImport(event)" accept=".gz,.tar,.agp">
