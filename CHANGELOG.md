@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.2 — 2026-12-15
+
+- **修复 Windows 本地版点击「进入」按钮把控制大厅跳成网页版反重力的问题**：
+  - [portal.js](static/portal.js) 与 [windows_overlay.py](windows_overlay.py) 在 Windows 本地模式下点击运行中账号的「进入」按钮时，改为调用 `POST /__suite/api/system/focus` 直接唤起并聚焦本机正在运行的官方 `Antigravity.exe` 桌面窗口，不再将 Antigravity Suite 窗口跳转到 `/` 网页反代界面；Linux 网页模式仍保持进入 `/` Web 界面。
+  - [platform_support/win32.py](platform_support/win32.py) 强化 `focus_process_window` / `focus_hwnd`：优先匹配有标题的 Electron 主窗口并借助 `AllowSetForegroundWindow` 与 `AttachThreadInput` 可靠恢复最小化/后台窗口到前台。
+
 ## 0.13.1 — 2026-12-15
 
 - **Windows 本地版「更新项目」正式支持真正的一键自动更新**（[suite_updater.py](suite_updater.py)、[windows_app.py](windows_app.py)、[AntigravitySuite.iss](packaging/windows/AntigravitySuite.iss)、[update.js](static/update.js)）：

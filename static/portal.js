@@ -703,8 +703,14 @@ let currentStatus = null;
             fetchStatus();
         }
 
-        function profileAction(id) {
+        async function profileAction(id) {
             if (currentStatus.active_profile?.id === id && currentStatus.antigravity_ready && !currentStatus.starting_profile_id) {
+                if (currentStatus.platform === 'windows' && currentStatus.local_mode) {
+                    const res = await fetch('/__suite/api/system/focus', {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+                    const data = await res.json().catch(() => ({}));
+                    if (!data.running) await fetchStatus();
+                    return;
+                }
                 window.location.href = "/";
                 return;
             }

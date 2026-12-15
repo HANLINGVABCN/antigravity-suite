@@ -210,8 +210,49 @@ def win_process_csrf_token(pid):
     return None
 
 
+def _activate_hwnd(hwnd):
+    """Reliably restore and bring a Win32 HWND to the foreground across threads."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        SW_SHOW = 5
+        SW_RESTORE = 9
+        ASFW_ANY = 0xFFFFFFFF
+        hwnd_int = int(hwnd)
+
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        target_tid = user32.GetWindowThreadProcessId(hwnd_int, None)
+        cur_tid = kernel32.GetCurrentThreadId()
+
+        attached_fg = False
+        attached_target = False
+        try:
+            user32.AllowSetForegroundWindow(ASFW_ANY)
+            if fg_tid and fg_tid != cur_tid:
+                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+                attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+            if user32.IsIconic(hwnd_int):
+                user32.ShowWindow(hwnd_int, SW_RESTORE)
+            else:
+                user32.ShowWindow(hwnd_int, SW_SHOW)
+            user32.BringWindowToTop(hwnd_int)
+            user32.SetForegroundWindow(hwnd_int)
+            return True
+        finally:
+            if attached_target:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+    except Exception:
+        return False
+
+
 def focus_process_window(pid):
-    """Bring the visible top-level window of pid (or its descendants) to the foreground on Windows."""
+    """Bring the main top-level window of pid (or its descendants) to the foreground on Windows."""
     if not IS_WINDOWS or not pid:
         return False
     target_pids = {int(pid)}
@@ -223,47 +264,33 @@ def focus_process_window(pid):
         pass
     try:
         user32 = ctypes.windll.user32
-        SW_RESTORE = 9
-        focused = False
+        GW_OWNER = 4
+        titled_candidates = []
+        fallback_candidates = []
         WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
         def callback(hwnd, _lparam):
-            nonlocal focused
             win_pid = ctypes.c_ulong()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
             if win_pid.value in target_pids and user32.IsWindowVisible(hwnd):
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.BringWindowToTop(hwnd)
-                user32.SetForegroundWindow(hwnd)
-                focused = True
-                return False
+                owner = user32.GetWindow(hwnd, GW_OWNER)
+                title_len = user32.GetWindowTextLengthW(hwnd)
+                if not owner and title_len > 0:
+                    titled_candidates.append(int(hwnd))
+                else:
+                    fallback_candidates.append(int(hwnd))
             return True
 
         user32.EnumWindows(WNDENUMPROC(callback), 0)
-        return focused
+        chosen = titled_candidates[0] if titled_candidates else (fallback_candidates[0] if fallback_candidates else None)
+        return _activate_hwnd(chosen) if chosen else False
     except Exception:
         return False
 
 
 def focus_hwnd(hwnd):
     """Restore (if minimized) and bring a specific Win32 HWND to the foreground."""
-    if not IS_WINDOWS or not hwnd:
-        return False
-    try:
-        user32 = ctypes.windll.user32
-        SW_RESTORE = 9
-        SW_SHOW = 5
-        hwnd_int = int(hwnd)
-        if user32.IsIconic(hwnd_int):
-            user32.ShowWindow(hwnd_int, SW_RESTORE)
-        else:
-            user32.ShowWindow(hwnd_int, SW_SHOW)
-        user32.BringWindowToTop(hwnd_int)
-        user32.SetForegroundWindow(hwnd_int)
-        return True
-    except Exception:
-        return False
+    return _activate_hwnd(hwnd)
 
 
 def is_pid_running(pid):
