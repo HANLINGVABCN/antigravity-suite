@@ -25,11 +25,63 @@ def _same_path(left, right):
         a, b = str(left), str(right)
     return a.lower() == b.lower() if IS_WINDOWS else a == b
 
+_RESERVED_LAUNCH_PREFIXES = (
+    '--proxy-server',
+    '--proxy-bypass-list',
+    '--proxy-pac-url',
+    '--no-proxy-server',
+    '--user-data-dir',
+    '--force-webrtc-ip-handling-policy',
+)
+
+
+def resolve_compatible_launch_args(runtime_home, data_dir=None, extra_args=None):
+    """Collect safe extra Antigravity launch flags (Powertools CDP flag, shortcut backups, user config)."""
+    result = []
+    seen_flags = set()
+
+    def _add(flag):
+        text = str(flag or '').strip()
+        if not text.startswith('--') or any(ch in text for ch in ('\r', '\n', '\0')):
+            return
+        lower = text.lower()
+        if any(lower == prefix or lower.startswith(prefix + '=') for prefix in _RESERVED_LAUNCH_PREFIXES):
+            return
+        key = lower.split('=', 1)[0]
+        if key not in seen_flags:
+            seen_flags.add(key)
+            result.append(text)
+
+    if isinstance(extra_args, (list, tuple)):
+        for item in extra_args:
+            _add(item)
+
+    if data_dir:
+        try:
+            from platform_support.win_shortcuts import preserved_shortcut_args
+            for flag in preserved_shortcut_args(data_dir):
+                _add(flag)
+        except Exception:
+            pass
+
+    if runtime_home is not None:
+        try:
+            powertools_dir = Path(runtime_home) / '.gemini' / 'config' / 'plugins' / 'agy-powertools'
+            if powertools_dir.is_dir():
+                _add('--remote-debugging-port=0')
+        except OSError:
+            pass
+
+    return result
+
+
 class ProcessSupervisor:
-    def __init__(self,antigravity_bin='/opt/Antigravity/antigravity',display=':99',log_path=None,runtime_home=None):
+    def __init__(self,antigravity_bin='/opt/Antigravity/antigravity',display=':99',log_path=None,runtime_home=None,data_dir=None,extra_args=None):
         self.antigravity_bin=antigravity_bin
         self.display=display
         self.runtime_home=Path(runtime_home or Path.home())
+        self.data_dir=Path(data_dir) if data_dir is not None else None
+        self.extra_args=list(extra_args) if isinstance(extra_args,(list,tuple)) else []
         self.log_path=Path(log_path or self.runtime_home/'.config/Antigravity/logs/main.log')
         self.process=None; self.active_port=None; self.active_scheme=None; self.current_proxy_url=None
         self.is_restarting=False; self.last_error=''; self._running=True
@@ -173,6 +225,7 @@ class ProcessSupervisor:
             else:
                 cmd=[self.antigravity_bin,'--no-sandbox','--disable-gpu','--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
                      '--user-data-dir='+str(self.config_dir)]
+            cmd.extend(resolve_compatible_launch_args(self.runtime_home, data_dir=self.data_dir, extra_args=self.extra_args))
             if proxy_url:
                 for k in ['http_proxy','https_proxy','all_proxy','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY']: env[k]=proxy_url
                 cmd.append('--proxy-server='+proxy_url)

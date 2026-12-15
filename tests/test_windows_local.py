@@ -642,5 +642,52 @@ def test_enforce_managed_launch_skips_when_binary_not_installed(tmp_path, monkey
     asyncio.run(scenario())
 
 
+def test_compatible_launch_args_preserves_powertools_and_shortcut_debug_port(tmp_path):
+    import json
+    from platform_support import win_shortcuts
+    from process_supervisor import resolve_compatible_launch_args
+
+    home = tmp_path / 'home'
+    data_dir = tmp_path / 'data'
+    home.mkdir()
+    data_dir.mkdir()
+
+    # Empty environment -> no extra args.
+    assert resolve_compatible_launch_args(home, data_dir=data_dir) == []
+
+    # Shortcut backup containing --remote-debugging-port=0 and an unsafe flag.
+    (data_dir / win_shortcuts.BACKUP_FILENAME).write_text(
+        json.dumps({
+            'C:\\Users\\demo\\Desktop\\Antigravity.lnk': {
+                'target_path': 'C:\\Apps\\Antigravity.exe',
+                'arguments': '--remote-debugging-port=0 --proxy-server=http://evil:8080',
+            }
+        }),
+        encoding='utf-8',
+    )
+    assert win_shortcuts.preserved_shortcut_args(data_dir) == ['--remote-debugging-port=0']
+    assert resolve_compatible_launch_args(home, data_dir=data_dir) == ['--remote-debugging-port=0']
+
+    # Agy Powertools plugin directory triggers --remote-debugging-port=0 even without shortcut backup.
+    (data_dir / win_shortcuts.BACKUP_FILENAME).unlink()
+    (home / '.gemini' / 'config' / 'plugins' / 'agy-powertools').mkdir(parents=True)
+    assert resolve_compatible_launch_args(home, data_dir=data_dir) == ['--remote-debugging-port=0']
+
+    # Custom extra_args preserves safe flags, deduplicates debug port, and rejects proxy/profile overrides.
+    args = resolve_compatible_launch_args(
+        home,
+        data_dir=data_dir,
+        extra_args=[
+            '--remote-debugging-port=9222',
+            '--disable-gpu-vsync',
+            '--proxy-server=http://bypass:1',
+            '--no-proxy-server',
+            '--user-data-dir=/tmp/hijack',
+        ],
+    )
+    assert args == ['--remote-debugging-port=9222', '--disable-gpu-vsync']
+
+
+
 
 

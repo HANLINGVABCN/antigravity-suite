@@ -1,6 +1,8 @@
 """Reversible takeover of Windows Desktop / Start Menu Antigravity shortcuts (no UAC)."""
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -162,6 +164,43 @@ def load_backups(data_dir):
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+_SAFE_SHORTCUT_FLAG_RE = re.compile(r'^--remote-debugging-port=\d{1,5}$')
+
+
+def preserved_shortcut_args(data_dir):
+    """Extract safe compatible flags (e.g. --remote-debugging-port=0) from backed-up shortcuts."""
+    if not data_dir:
+        return []
+    backups = load_backups(data_dir)
+    found = []
+    seen = set()
+    for meta in backups.values():
+        raw = str((meta or {}).get('arguments') or '').strip()
+        if not raw:
+            continue
+        try:
+            tokens = shlex.split(raw, posix=False)
+        except ValueError:
+            tokens = raw.split()
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i].strip('"\'')
+            if _SAFE_SHORTCUT_FLAG_RE.match(tok):
+                if tok not in seen:
+                    seen.add(tok)
+                    found.append(tok)
+            elif tok == '--remote-debugging-port' and i + 1 < len(tokens):
+                nxt = tokens[i + 1].strip('"\'')
+                if nxt.isdigit() and len(nxt) <= 5:
+                    combined = f'--remote-debugging-port={nxt}'
+                    if combined not in seen:
+                        seen.add(combined)
+                        found.append(combined)
+                    i += 1
+            i += 1
+    return found
 
 
 def find_antigravity_shortcuts(antigravity_bin=None, search_dirs=None, reader=read_shortcut):

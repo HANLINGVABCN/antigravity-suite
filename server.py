@@ -65,7 +65,11 @@ class SuiteState:
         self.cfg.setdefault('core_directory',str(self.data/'core'))
         self.profiles=profile_mgr or ProfileManager(self.data,cfg['profiles_dir'],cfg['runtime_home'])
         self.proxies=ProxyManager(self.data)
-        self.supervisor=supervisor or ProcessSupervisor(cfg['antigravity_bin'],cfg['display_num'],runtime_home=cfg['runtime_home'])
+        self.supervisor=supervisor or ProcessSupervisor(
+            cfg['antigravity_bin'], cfg['display_num'],
+            runtime_home=cfg['runtime_home'], data_dir=self.data,
+            extra_args=cfg.get('antigravity_extra_args'),
+        )
         self.installer=CoreInstaller(cfg,self.supervisor)
         self.active=cfg.get('active_profile_id'); self.loaded=None; self.busy=False; self.last_error=''
         self.lock=asyncio.Lock(); self.pending_oauth={}; self.login_attempts={}; self.http=None
