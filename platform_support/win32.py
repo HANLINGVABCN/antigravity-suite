@@ -2,12 +2,15 @@
 import ctypes
 import os
 import platform
+import shutil
 import struct
 import subprocess
 import sys
 import time
+import webbrowser
 from pathlib import Path
 
+from platform_support.fs import ensure_private_dir
 from platform_support.paths import default_config_dir, windows_binary_candidates
 
 IS_WINDOWS = sys.platform == 'win32'
@@ -208,9 +211,16 @@ def win_process_csrf_token(pid):
 
 
 def focus_process_window(pid):
-    """Bring the visible top-level window of pid to the foreground on Windows."""
+    """Bring the visible top-level window of pid (or its descendants) to the foreground on Windows."""
     if not IS_WINDOWS or not pid:
         return False
+    target_pids = {int(pid)}
+    try:
+        for desc in win_descendants(pid):
+            if desc.get('pid'):
+                target_pids.add(int(desc['pid']))
+    except Exception:
+        pass
     try:
         user32 = ctypes.windll.user32
         SW_RESTORE = 9
@@ -221,9 +231,10 @@ def focus_process_window(pid):
             nonlocal focused
             win_pid = ctypes.c_ulong()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
-            if win_pid.value == int(pid) and user32.IsWindowVisible(hwnd):
+            if win_pid.value in target_pids and user32.IsWindowVisible(hwnd):
                 if user32.IsIconic(hwnd):
                     user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.BringWindowToTop(hwnd)
                 user32.SetForegroundWindow(hwnd)
                 focused = True
                 return False
@@ -233,6 +244,228 @@ def focus_process_window(pid):
         return focused
     except Exception:
         return False
+
+
+def focus_window_by_title(title_substring):
+    """Find a visible top-level Windows window containing title_substring and focus it."""
+    if not IS_WINDOWS or not title_substring:
+        return False
+    needle = str(title_substring).lower()
+    try:
+        user32 = ctypes.windll.user32
+        SW_RESTORE = 9
+        focused = False
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def callback(hwnd, _lparam):
+            nonlocal focused
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if needle in buf.value.lower():
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+                focused = True
+                return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(callback), 0)
+        return focused
+    except Exception:
+        return False
+
+
+def find_app_mode_browser(candidates=None):
+    """Locate Microsoft Edge or Google Chrome on Windows for standalone --app= desktop windows."""
+    if candidates is not None:
+        search = [Path(p) for p in candidates]
+    else:
+        search = []
+        for env_key in ('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'):
+            root = os.environ.get(env_key)
+            if root:
+                search.append(Path(root) / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe')
+        for env_key in ('ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
+            root = os.environ.get(env_key)
+            if root:
+                search.append(Path(root) / 'Google' / 'Chrome' / 'Application' / 'chrome.exe')
+    for candidate in search:
+        try:
+            if candidate.is_file():
+                return str(candidate.resolve())
+        except OSError:
+            continue
+    for exe in ('msedge', 'chrome'):
+        found = shutil.which(exe)
+        if found:
+            return found
+    return None
+
+
+def build_portal_window_command(url, data_dir=None, browser_exe=None):
+    """Build command to open the Control Center in a chromeless standalone desktop window."""
+    browser = browser_exe or find_app_mode_browser()
+    if not browser:
+        return None
+    cmd = [
+        str(browser),
+        f'--app={url}',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-default-apps',
+        '--window-size=1260,840',
+    ]
+    if data_dir is not None:
+        profile_dir = Path(data_dir).expanduser().resolve() / 'portal-window'
+        try:
+            ensure_private_dir(profile_dir)
+            first_run = profile_dir / 'First Run'
+            if not first_run.exists():
+                first_run.write_text('', encoding='utf-8')
+            cmd.append(f'--user-data-dir={profile_dir}')
+        except OSError:
+            pass
+    return cmd
+
+
+def open_portal_window(url, data_dir=None, title_hint='Antigravity 控制管理中心', prefer_app_window=True):
+    """Open the Control Center as a standalone desktop window on Windows, falling back to browser."""
+    if IS_WINDOWS and prefer_app_window:
+        if title_hint and focus_window_by_title(title_hint):
+            return 'focused'
+        cmd = build_portal_window_command(url, data_dir=data_dir)
+        if cmd:
+            try:
+                flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+                subprocess.Popen(cmd, creationflags=flags, close_fds=True)
+                return 'app_window'
+            except OSError:
+                pass
+    webbrowser.open(url)
+    return 'browser'
+
+
+def is_windows_admin():
+    """Return True if the current Windows process holds elevated Administrator privileges."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def show_windows_message(title, message, kind='info', yes_no=False):
+    """Display a native Win32 MessageBoxW dialog (safe no-op on non-Windows)."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        MB_OK = 0x00000000
+        MB_YESNO = 0x00000004
+        MB_ICONERROR = 0x00000010
+        MB_ICONWARNING = 0x00000030
+        MB_ICONINFO = 0x00000040
+        MB_SETFOREGROUND = 0x00010000
+        MB_TOPMOST = 0x00040000
+        IDYES = 6
+        IDOK = 1
+        icon = {'error': MB_ICONERROR, 'warning': MB_ICONWARNING}.get(kind, MB_ICONINFO)
+        buttons = MB_YESNO if yes_no else MB_OK
+        result = ctypes.windll.user32.MessageBoxW(
+            None, str(message), str(title), buttons | icon | MB_SETFOREGROUND | MB_TOPMOST
+        )
+        return result == (IDYES if yes_no else IDOK)
+    except Exception:
+        return False
+
+
+def check_dir_accessible(path):
+    """Return True if path does not exist yet or is readable & writable by the current user."""
+    target = Path(path)
+    try:
+        if not target.exists():
+            return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    try:
+        list(target.iterdir())
+        probe = target / f'.ag-access-probe-{os.getpid()}'
+        probe.write_bytes(b'ok')
+        probe.unlink(missing_ok=True)
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+
+
+def _current_windows_account():
+    user = os.environ.get('USERNAME', '').strip()
+    domain = os.environ.get('USERDOMAIN', '').strip()
+    if domain and user:
+        return f'{domain}\\{user}'
+    return user
+
+
+def repair_windows_dir_permissions(path, owner=None):
+    """Reset broken Windows protected DACLs (e.g. from legacy v0.11.0 admin install) on a data directory."""
+    if not IS_WINDOWS:
+        return True
+    target = Path(path).expanduser().resolve()
+    if not target.exists():
+        return True
+    kwargs = dict(capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
+    if hasattr(subprocess, 'CREATE_NO_WINDOW'):
+        kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+    target_str = str(target)
+    account = (owner or _current_windows_account() or '').strip()
+
+    # Restore inherited per-user ACLs (fixes Python 3.11.9+ mode=0o700 D:P lockout).
+    r_reset = subprocess.run(['icacls', target_str, '/reset', '/T', '/C', '/Q'], **kwargs)
+    if r_reset.returncode != 0:
+        # Take ownership first if current elevated token is not yet owner, then retry reset.
+        subprocess.run(['takeown', '/F', target_str, '/R', '/D', 'Y'], **kwargs)
+        subprocess.run(['icacls', target_str, '/reset', '/T', '/C', '/Q'], **kwargs)
+    if account:
+        subprocess.run(['icacls', target_str, '/grant', f'{account}:(OI)(CI)F', '/T', '/C', '/Q'], **kwargs)
+    return check_dir_accessible(target)
+
+
+def elevate_repair_permissions(target_dir, exe_path=None, script_path=None, owner=None, wait_timeout=15.0):
+    """Trigger a one-time UAC elevation to repair locked data directory ACLs and wait until accessible."""
+    if not IS_WINDOWS:
+        return False
+    target = str(Path(target_dir).expanduser().resolve())
+    account = (owner or _current_windows_account() or '').strip()
+    is_frozen = bool(getattr(sys, 'frozen', False))
+    executable = str(Path(exe_path or sys.executable).resolve())
+    args = []
+    if not is_frozen and script_path:
+        args.append(f'"{Path(script_path).resolve()}"')
+    args.extend(['--repair-permissions', '--data-dir', f'"{target}"'])
+    if account:
+        args.extend(['--owner', f'"{account}"'])
+    params = ' '.join(args)
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(None, 'runas', executable, params, None, 0)
+    except Exception:
+        return False
+    if rc <= 32:
+        return False
+    deadline = time.monotonic() + wait_timeout
+    while time.monotonic() < deadline:
+        if check_dir_accessible(target):
+            return True
+        time.sleep(0.25)
+    return check_dir_accessible(target)
 
 
 def is_process_using_proxy(info, expected_proxy_url=None):

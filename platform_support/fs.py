@@ -75,6 +75,20 @@ def safe_chown_nofollow(path, uid, gid=None):
         os.close(fd)
 
 
+def ensure_private_dir(path, mode=0o700):
+    """Create a directory safely without triggering Windows Python 3.11.9+ protected DACL lockout."""
+    target = Path(path)
+    if IS_WINDOWS:
+        # Python 3.11.9+/3.13+ interprets mode=0o700 on Windows as a protected DACL
+        # (D:P granting only SYSTEM, Administrators, and OWNER RIGHTS), stripping inherited
+        # per-user ACEs. If created while UAC-elevated (owner=Administrators), standard
+        # user runs are permanently locked out with WinError 5 (Access is denied).
+        target.mkdir(parents=True, exist_ok=True)
+    else:
+        target.mkdir(parents=True, exist_ok=True, mode=mode)
+    return target
+
+
 def safe_ensure_dir(path, mode=0o700, uid=None):
     """Ensure a real (non-symlink) directory exists and optionally set ownership safely."""
     target = Path(path)
@@ -83,7 +97,7 @@ def safe_ensure_dir(path, mode=0o700, uid=None):
     if target.exists() and not target.is_dir():
         raise ValueError('目标路径不是目录：' + str(target))
     created = not target.exists()
-    target.mkdir(parents=True, exist_ok=True, mode=mode)
+    ensure_private_dir(target, mode=mode)
     if target.is_symlink():
         raise ValueError('目录不能是符号链接：' + str(target))
     if uid is not None and hasattr(os, 'geteuid') and hasattr(os, 'fchown'):
@@ -141,7 +155,7 @@ def atomic_write_bytes(path, value, mode=0o600, uid=None):
     target = Path(path)
     if target.is_symlink() or any(parent.is_symlink() for parent in target.parents):
         raise ValueError('目标文件路径不能经过符号链接')
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_private_dir(target.parent, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix='.' + target.name + '.')
     try:
         with os.fdopen(fd, 'wb') as stream:

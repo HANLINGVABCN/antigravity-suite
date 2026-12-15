@@ -11,7 +11,8 @@ import tempfile
 import hashlib
 from pathlib import Path
 from discovery import engine_processes,config_dir_for
-from platform_support.fs import open_log_nofollow, safe_ensure_dir
+from platform_support.fs import ensure_private_dir, open_log_nofollow, safe_ensure_dir
+from platform_support.paths import default_config_dir
 from platform_support.win32 import wait_lockfile_released
 from process_tracking import ExistingProcess,stop_process,process_ports,process_csrf_token
 
@@ -30,17 +31,18 @@ class ProcessSupervisor:
         self.antigravity_bin=antigravity_bin
         self.display=display
         self.runtime_home=Path(runtime_home or Path.home())
-        self.log_path=Path(log_path or self.runtime_home/'.config/Antigravity/logs/main.log')
+        self.config_dir=default_config_dir(self.runtime_home)
+        self.log_path=Path(log_path or self.config_dir/'logs/main.log')
         self.process=None; self.active_port=None; self.active_scheme=None; self.current_proxy_url=None
         self.is_restarting=False; self.last_error=''; self._running=True
         self.exit_sequence=0
         self._lock=threading.RLock(); self._monitor_thread=None; self._xvfb=None
         self._temp=None
-        self.native=False;self.run_uid=None;self.session_env={};self.config_dir=self.runtime_home/'.config/Antigravity'
+        self.native=False;self.run_uid=None;self.session_env={}
     def set_home(self, home):
         self.runtime_home=Path(home)
         self.native=False;self.run_uid=None;self.session_env={}
-        self.config_dir=self.runtime_home/'.config/Antigravity'
+        self.config_dir=default_config_dir(self.runtime_home)
         self.log_path=self.config_dir/'logs/main.log'
     def configure_native(self, profile):
         self.runtime_home=Path(profile['native_home']);self.config_dir=Path(profile['native_config_dir'])
@@ -134,7 +136,7 @@ class ProcessSupervisor:
                 raise RuntimeError('已有反重力实例未就绪；请查看它的原生运行日志')
             if not self.installed(): raise RuntimeError('反重力本体尚未安装')
             self.ensure_xvfb()
-            self.runtime_home.mkdir(parents=True,exist_ok=True,mode=0o700)
+            ensure_private_dir(self.runtime_home, mode=0o700)
             env=os.environ.copy()
             if self.native:env.update(self.session_env)
             if self._temp:self._temp.cleanup()

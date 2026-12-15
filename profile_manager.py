@@ -12,6 +12,7 @@ import base64
 import socket
 from pathlib import Path, PurePosixPath
 from config import atomic_json
+from platform_support.fs import ensure_private_dir
 from shared_history import SharedHistory
 
 IGNORE = {'SingletonLock', 'SingletonSocket', 'SingletonCookie', 'Crashpad', 'lockfile', '.updaterId'}
@@ -30,7 +31,7 @@ def remove_path(path):
 class ProfileManager:
     def __init__(self, data_dir, profiles_dir, runtime_home=None):
         self.data_dir, self.profiles_dir = Path(data_dir), Path(profiles_dir)
-        self.profiles_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_private_dir(self.profiles_dir, mode=0o700)
         self.meta_file = self.data_dir / 'profiles.json'
         self.profiles = json.loads(self.meta_file.read_text(encoding='utf-8')) if self.meta_file.exists() else []
         self.legacy_home = Path(runtime_home or self.data_dir / 'runtime-home')
@@ -48,7 +49,7 @@ class ProfileManager:
         else:self.cli_proxy=None
     def _set_home(self, home):
         self.home = Path(home)
-        self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_private_dir(self.home, mode=0o700)
         self.runtime_targets = [
             (self.home / '.gemini/jetski-standalone-oauth-token', 'jetski-standalone-oauth-token'),
             (self.home / '.config/Antigravity', 'Antigravity_config'),
@@ -81,7 +82,7 @@ class ProfileManager:
             item=dict(id=identifier,name='已有共享配置 · '+Path(spec['home']).name,email='未登录',proxy_id='',
                 created_at=stamp,last_used_at=stamp,kind='existing')
             self.profiles.append(item)
-            (self.profiles_dir/identifier/'store').mkdir(parents=True,exist_ok=True,mode=0o700)
+            ensure_private_dir(self.profiles_dir/identifier/'store', mode=0o700)
         updates=dict(native_home=spec['home'],native_config_dir=spec['config_dir'],native_uid=spec['uid'],
             native_binary=spec['binary'],native_display=spec['display'],native_env=spec.get('session_env',{}),available=spec['available'])
         changed=any(item.get(k)!=v for k,v in updates.items())
@@ -244,7 +245,7 @@ class ProfileManager:
         if not isinstance(name,str) or not name.strip(): raise ValueError('档案名称不能为空')
         p_id = identifier or uuid.uuid4().hex
         if not isinstance(p_id,str) or not re.fullmatch(r'[a-f0-9]{32}',p_id) or self.get_profile(p_id):raise ValueError('新配置身份无效或已存在')
-        (self.profiles_dir / p_id / 'store').mkdir(parents=True, mode=0o700)
+        ensure_private_dir(self.profiles_dir / p_id / 'store', mode=0o700)
         stamp = time.strftime('%Y-%m-%d %H:%M:%S')
         item = dict(id=p_id,name=name.strip(),email=email.strip() or '未登录',proxy_id=proxy_id or '',
                     created_at=stamp,last_used_at=stamp)

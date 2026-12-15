@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from config import RESOURCE_DIR,SUITE_DIR,atomic_json
+from platform_support.fs import ensure_private_dir
 from service_control import launch_worker
 
 BUSY={'queued','stopping','starting','recovering'}
@@ -47,8 +48,8 @@ class ServiceRestart:
             if self.running_port!=s.cfg['listen_port']:
                 from configure_install import check_listen_port
                 check_listen_port(dict(version=1,data_dir=str(s.data.resolve()),mode='existing',updates={}),s.data)
-            self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
-            identifier=secrets.token_hex(12);folder=self.root/identifier;folder.mkdir(mode=0o700)
+            ensure_private_dir(self.root, mode=0o700)
+            identifier=secrets.token_hex(12);folder=self.root/identifier;ensure_private_dir(folder, mode=0o700)
             plan=dict(job_id=identifier,job_dir=str(folder),data=str(s.data),state_file=str(self.file),
                 controller=s.updater.controller,version=((RESOURCE_DIR/'VERSION') if (RESOURCE_DIR/'VERSION').is_file() else (SUITE_DIR/'VERSION')).read_text(encoding='utf-8').strip(),
                 old_port=self.running_port,old_host=self.running_host,started_at=time.time())

@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from platform_support.fs import ensure_private_dir
 from service_control import control
 
 METADATA_FILES=('config.json','profiles.json','proxies.json','shared-native-runtime.json','login-session-state.json')
@@ -39,7 +40,7 @@ def _move_dir(src, dst):
 
 
 def atomic(path,value):
-    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    path=Path(path);ensure_private_dir(path.parent, mode=0o700)
     fd,temp=tempfile.mkstemp(dir=path.parent,prefix='.update-')
     try:
         with os.fdopen(fd,'w',encoding='utf-8') as output:
@@ -188,7 +189,7 @@ def prune_update_artifacts(plan,keep=2):
 def run_update(plan,service=control,health=check_running,build=build_environment,reuse_check=can_reuse_environment):
     os.umask(0o077)
     live=Path(plan['live']).resolve();source=Path(plan['source']).resolve();job=Path(plan['job_dir']).resolve()
-    backup=job/'backup';backup.mkdir(mode=0o700,exist_ok=True)
+    backup=job/'backup';ensure_private_dir(backup, mode=0o700)
     old_version=(live/'VERSION').read_text(encoding='utf-8').strip()
     source_manifest=plan['files']
     for name,expected in source_manifest.items():

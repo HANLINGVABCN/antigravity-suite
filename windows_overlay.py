@@ -2,10 +2,10 @@
 import json
 import logging
 import threading
-import webbrowser
 from pathlib import Path
 
 from config import atomic_json
+from platform_support.win32 import open_portal_window
 
 BG_DARK = '#0f172a'
 BG_CARD = '#1e293b'
@@ -417,7 +417,7 @@ class FloatingOverlay:
         tk.Button(
             footer, text='打开管理大厅', relief='flat', bd=0, bg=BG_CARD, fg=TEXT_MAIN,
             font=('Microsoft YaHei UI', 8), padx=10, pady=4, cursor='hand2',
-            command=lambda: webbrowser.open(self.portal_url),
+            command=lambda: open_portal_window(self.portal_url, self.data_dir),
         ).pack(side='right')
 
         self.only_running_var = tk.BooleanVar(value=bool(self.prefs.get('only_when_running', False)))

@@ -1,6 +1,6 @@
 ; Antigravity Suite Windows Installer (Inno Setup 6, per-user non-UAC)
 #ifndef AppVersion
-  #define AppVersion "0.10.6"
+  #define AppVersion "0.11.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\AntigravitySuite"
@@ -52,9 +52,10 @@ Name: "{autoprograms}\Antigravity Suite"; Filename: "{app}\AntigravitySuite.exe"
 Name: "{autodesktop}\Antigravity Suite"; Filename: "{app}\AntigravitySuite.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\AntigravitySuite.exe"; Parameters: "--install-autostart"; Flags: runhidden waituntilterminated; Tasks: autostart
-Filename: "{app}\AntigravitySuite.exe"; Parameters: "--takeover-shortcuts"; Flags: runhidden waituntilterminated; Tasks: takeover
-Filename: "{app}\AntigravitySuite.exe"; Description: "启动 Antigravity Suite 本地控制中心"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\AntigravitySuite.exe"; Parameters: "--repair-permissions"; Flags: runhidden waituntilterminated; Check: IsAdmin
+Filename: "{app}\AntigravitySuite.exe"; Parameters: "--install-autostart"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: autostart
+Filename: "{app}\AntigravitySuite.exe"; Parameters: "--takeover-shortcuts"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: takeover
+Filename: "{app}\AntigravitySuite.exe"; Description: "启动 Antigravity Suite 本地控制中心"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{app}\AntigravitySuite.exe"; Parameters: "--restore-shortcuts"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreAntigravityShortcuts"
