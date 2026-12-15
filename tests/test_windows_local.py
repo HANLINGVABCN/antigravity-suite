@@ -870,6 +870,53 @@ def test_windows_credential_manager_switching_repair_and_logout(tmp_path, monkey
     asyncio.run(scenario())
 
 
+def test_windows_enter_focuses_native_window_via_api_and_overlay(tmp_path, monkeypatch):
+    import time
+    import server as server_mod
+    import windows_overlay
+    from test_suite import FakeProcess
+
+    focused_pids = []
+    monkeypatch.setattr(server_mod, 'focus_process_window', lambda pid: focused_pids.append(pid) or True)
+
+    async def scenario():
+        cfg = config(tmp_path)
+        cfg['local_mode'] = True
+        sup = FakeSupervisor(port=45123)
+        proc = FakeProcess()
+        proc.pid = 24680
+        sup.process = proc
+        app = create_app(cfg, supervisor=sup)
+        runner, port = await start(app)
+        base = f'http://127.0.0.1:{port}'
+        try:
+            async with aiohttp.ClientSession() as client:
+                resp = await client.post(base + '/__suite/api/system/focus', json={})
+                assert resp.status == 200
+                data = await resp.json()
+                assert data == {'ok': True, 'focused': True, 'running': True}
+                assert focused_pids == [24680]
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())
+
+    # Overlay Enter action must call /__suite/api/system/focus rather than opening '/'.
+    api_calls = []
+    monkeypatch.setattr(
+        windows_overlay,
+        '_overlay_api',
+        lambda url, method='GET', payload=None, timeout=2.0: api_calls.append((url, method, payload)) or (200, {'ok': True}),
+    )
+    overlay = windows_overlay.FloatingOverlay(None, {'data_dir': str(tmp_path)}, 'http://127.0.0.1:18888/?portal=1', api_base_url='http://127.0.0.1:18888')
+    overlay._focus_antigravity()
+    deadline = time.monotonic() + 2.0
+    while not api_calls and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert api_calls == [('http://127.0.0.1:18888/__suite/api/system/focus', 'POST', {})]
+
+
+
 
 
 

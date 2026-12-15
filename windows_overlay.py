@@ -201,6 +201,30 @@ class FloatingOverlay:
             open_in_default_browser(self.base_url + path)
         threading.Thread(target=_req, daemon=True).start()
 
+    def _focus_antigravity(self):
+        """Bring the running native Windows Antigravity window to the foreground (never open web proxy)."""
+        self._collapse()
+        if self.server_thread is None:
+            def _req():
+                try:
+                    _overlay_api(
+                        self.base_url + '/__suite/api/system/focus',
+                        method='POST',
+                        payload={},
+                        timeout=3.0,
+                    )
+                except Exception as exc:
+                    logging.warning('悬浮窗唤起官方反重力窗口失败：%s', exc)
+            threading.Thread(target=_req, daemon=True).start()
+            return
+        st = self.server_thread.state
+        if not st:
+            return
+        proc = st.supervisor.process
+        if proc and proc.poll() is None and getattr(proc, 'pid', None):
+            from platform_support.win32 import focus_process_window
+            threading.Thread(target=focus_process_window, args=(proc.pid,), daemon=True).start()
+
     def _dispatch_switch(self, profile_id):
         if self.server_thread is None:
             def _req():
@@ -434,7 +458,7 @@ class FloatingOverlay:
                         row, text='进入', width=5, relief='flat', bd=0,
                         bg='#10b981', fg='#042016', activebackground='#34d399', activeforeground='#042016',
                         font=('Microsoft YaHei UI', 8, 'bold'), cursor='hand2',
-                        command=lambda: self._open_window('/'),
+                        command=self._focus_antigravity,
                     ).pack(side='right', padx=(4, 0))
                     tk.Button(
                         row, text='运行中', width=6, relief='flat', bd=0,

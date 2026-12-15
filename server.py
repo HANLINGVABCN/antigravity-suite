@@ -1051,10 +1051,14 @@ async def api(request):
         return web.json_response(dict(ok=True,status='starting'),status=202)
     if path=='system/focus' and method=='POST':
         proc=s.supervisor.process
+        if not proc or proc.poll() is not None:
+            await s.refresh_runtime_status()
+            proc=s.supervisor.process
         focused=False
-        if proc and proc.poll() is None and getattr(proc,'pid',None):
+        running=bool(proc and proc.poll() is None)
+        if running and getattr(proc,'pid',None):
             focused=await asyncio.to_thread(focus_process_window,proc.pid)
-        return ok(focused=focused,running=bool(proc and proc.poll() is None))
+        return ok(focused=focused,running=running)
     if path=='system/window' and method=='POST':
         action=d.get('action','show')
         if action not in ('show','hide'):raise ValueError('不支持的窗口操作')
