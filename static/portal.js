@@ -198,13 +198,21 @@ let currentStatus = null;
             sysPill.textContent = `💻 内存: ${currentStatus.system?.mem_used || '-'} / Swap: ${currentStatus.system?.swap_used || '-'}`;
 
             const ipPill = document.getElementById("pill-cur-ip");
+            const tunList = Array.isArray(currentStatus.tun_interfaces) ? currentStatus.tun_interfaces : [];
             if (currentStatus.active_proxy) {
                 ipPill.className = "pill pill-active";
                 ipPill.textContent = `🛡️ 出口: ${currentStatus.active_proxy.name}`;
+            } else if (tunList.length > 0) {
+                ipPill.className = "pill";
+                ipPill.textContent = `🌐 出口: 系统 TUN (${tunList[0]})`;
             } else {
                 ipPill.className = "pill";
                 ipPill.textContent = `🌐 出口: 本机直连`;
             }
+
+            // Local Windows mode UI adaptation (hide remote-only logout button when passwordless local mode is active)
+            const logoutBtn = document.querySelector('button[onclick="logout()"]');
+            if (logoutBtn) logoutBtn.hidden = Boolean(currentStatus.local_mode);
 
             if (!PortalUI.canRenderCards()) return;
 
@@ -219,9 +227,17 @@ let currentStatus = null;
                     const isCur = currentStatus.active_profile?.id === p.id;
                     const isStarting = currentStatus.starting_profile_id === p.id || localStartingId === p.id;
                     const ready = isCur && currentStatus.antigravity_ready && !isStarting;
+                    const isLocalDesktop = Boolean(currentStatus.local_mode || currentStatus.platform === 'windows');
                     const detecting = currentStatus.diagnostics?.[p.id]?.status === 'checking';
                     const isDef = currentStatus.default_profile_id === p.id;
                     const boundProxy = (currentStatus.proxies || []).find(px => px.id === p.proxy_id);
+                    const launchLabel = isStarting ? '启动中…' : ready ? (isLocalDesktop ? '运行中' : '进入') : isCur ? '启动' : '切换并启动';
+                    const launchDisabled = isStarting || (currentStatus.starting_profile_id && !ready) || (ready && isLocalDesktop);
+                    const statePill = isCur
+                        ? (currentStatus.antigravity_ready
+                            ? '<span class="pill pill-running">● 当前运行</span>'
+                            : '<span class="pill pill-selected">● 已选中 · 已停止</span>')
+                        : '';
 
                     const div = document.createElement("div");
                     div.className = "card-item" + (isCur ? " active-item" : "");
@@ -229,7 +245,7 @@ let currentStatus = null;
                         <div class="card-head">
                             <div class="card-title">
                                 ${escapeHtml(p.name)}
-                                ${isCur && currentStatus.antigravity_ready ? '<span class="pill pill-running">● 当前运行</span>' : ''}
+                                ${statePill}
                                 ${isDef ? '<span class="tag-default">开机默认</span>' : ''}
                             </div>
                             <div class="card-email">
@@ -242,7 +258,7 @@ let currentStatus = null;
                         </div>
                         ${diagnosticMarkup(p)}
                         <div class="card-actions">
-                            <button class="btn ${ready ? 'btn-enter' : 'btn-primary'}" data-launch-id="${p.id}" onclick="profileAction('${p.id}')" ${isStarting || (currentStatus.starting_profile_id && !ready) ? 'disabled' : ''}>${isStarting ? '启动中…' : ready ? '进入' : '切换并启动'}</button>
+                            <button class="btn ${ready ? 'btn-enter' : 'btn-primary'}" data-launch-id="${p.id}" onclick="profileAction('${p.id}')" ${launchDisabled ? 'disabled' : ''}>${launchLabel}</button>
                             <button class="btn btn-secondary" onclick="detectProfile('${p.id}')" ${detecting ? 'disabled' : ''}>${detecting ? '检测中…' : '检测'}</button>
                             <button class="btn btn-secondary" onclick="openEditModal('${p.id}')">📝 详情与编辑</button>
                             <button class="btn btn-secondary" onclick="toggleDefault('${p.id}')">${isDef ? '取消默认' : '⭐️ 设为开机默认'}</button>
@@ -283,7 +299,7 @@ let currentStatus = null;
                         <div class="card-actions">
                             <button class="btn btn-secondary" onclick="openEditProxy('${px.id}')">详情与编辑</button>
                             <button class="btn btn-secondary" id="test-btn-${px.id}" onclick="testProxy('${px.id}')">⚡ 测试连通性与出口 IP</button>
-                            <span id="test-result-${px.id}" style="font-size:12px; color:var(--text-sub);"></span>
+                            <span id="test-result-${px.id}" style="font-size:12px; color:var(--text-sub);">${proxyTestResults[px.id] || ''}</span>
                         </div>
                     `;
                     proxyCards.push({id:px.id, className:div.className, html:div.innerHTML});
@@ -549,11 +565,16 @@ let currentStatus = null;
             }
         }
 
+        const proxyTestResults = {};
         async function testProxy(id) {
-            const btn = document.getElementById(`test-btn-${id}`);
-            const resEl = document.getElementById(`test-result-${id}`);
-            btn.disabled = true;
-            resEl.textContent = "正在测试...";
+            const setStatus = (html, disabled) => {
+                const btn = document.getElementById(`test-btn-${id}`);
+                const resEl = document.getElementById(`test-result-${id}`);
+                if (btn && disabled !== undefined) btn.disabled = disabled;
+                if (resEl) resEl.innerHTML = html;
+            };
+            proxyTestResults[id] = "正在测试...";
+            setStatus(proxyTestResults[id], true);
             try {
                 const res = await fetch("/__suite/api/proxies/test", {
                     method: "POST",
@@ -562,14 +583,14 @@ let currentStatus = null;
                 });
                 const data = await res.json();
                 if (data.ok) {
-                    resEl.innerHTML = `<span style="color:#34d399;">✓ 出口 IP: <b>${escapeHtml(data.ip)}</b> (${data.latency_ms}ms)</span>`;
+                    proxyTestResults[id] = `<span style="color:#34d399;">✓ 出口 IP: <b>${escapeHtml(data.ip)}</b> (${data.latency_ms}ms)</span>`;
                 } else {
-                    resEl.innerHTML = `<span style="color:#f87171;">✗ 失败: ${escapeHtml(data.error)}</span>`;
+                    proxyTestResults[id] = `<span style="color:#f87171;">✗ 失败: ${escapeHtml(data.error)}</span>`;
                 }
             } catch (e) {
-                resEl.textContent = "请求异常";
+                proxyTestResults[id] = "请求异常";
             } finally {
-                btn.disabled = false;
+                setStatus(proxyTestResults[id], false);
             }
         }
 
@@ -594,6 +615,7 @@ let currentStatus = null;
 
         function profileAction(id) {
             if (currentStatus.active_profile?.id === id && currentStatus.antigravity_ready && !currentStatus.starting_profile_id) {
+                if (currentStatus.local_mode || currentStatus.platform === 'windows') return;
                 window.location.href = "/";
                 return;
             }
@@ -954,8 +976,24 @@ let currentStatus = null;
 
         function openOAuthUrl() {
             if (!oauthAuthUrl) return;
-            window.open(oauthAuthUrl, "_blank", "noopener,noreferrer");
+            // In local mode, keep window.opener so the loopback callback page can auto-fill the callback URL.
+            if (currentStatus?.local_mode) window.open(oauthAuthUrl, "_blank");
+            else window.open(oauthAuthUrl, "_blank", "noopener,noreferrer");
         }
+
+        window.addEventListener("message", event => {
+            if (event.origin !== window.location.origin) return;
+            if (event.data?.type !== "ag_suite_oauth_callback" || typeof event.data.url !== "string") return;
+            const input = document.getElementById("oauth-code-input");
+            if (input && oauthSessionState) {
+                input.value = event.data.url;
+                const status = document.getElementById("oauth-copy-status");
+                if (status) {
+                    status.textContent = "✅ 已自动收到本机授权回调！请选择代理节点后点击“完成并绑定此档案”。";
+                    status.style.color = "#34d399";
+                }
+            }
+        });
 
         async function completeOAuth() {
             PortalUI.clearError("modal-oauth");

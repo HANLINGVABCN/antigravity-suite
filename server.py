@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import secrets
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -13,17 +14,52 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
-from config import DATA_DIR, SUITE_DIR, atomic_json, check_password, hash_password, load_config, save_config
+from config import DATA_DIR, RESOURCE_DIR, SUITE_DIR, atomic_json, check_password, hash_password, load_config, save_config
 from core_installer import CoreInstaller
 from gateway import proxy
+from platform_support.win32 import detect_tun_interfaces, focus_process_window, win_memory_info
 from process_supervisor import ProcessSupervisor
 from profile_manager import ProfileManager
 from proxy_manager import ProxyManager
 from privacy import privacy_guard
 
+IS_WINDOWS = sys.platform == 'win32'
+LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+
+
+def is_local_mode(cfg):
+    return bool(cfg.get('local_mode')) and cfg.get('listen_host', '127.0.0.1') in LOOPBACK_HOSTS
+
+
+def client_ip(request, cfg):
+    remote = request.remote or 'unknown'
+    if cfg.get('trusted_proxy') and remote in ('127.0.0.1', '::1'):
+        real = request.headers.get('X-Real-IP', '').strip()
+        if real:
+            return real
+        forwarded = request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
+        if forwarded:
+            return forwarded
+    return remote
+
+
+def _session_cookie_matches(expected, supplied):
+    if expected is None and supplied is None:
+        return True
+    if not isinstance(expected, str) or not isinstance(supplied, str):
+        return False
+    return hmac.compare_digest(expected, supplied)
+
+
+def _host_without_port(host_header):
+    raw = (host_header or '').strip().lower()
+    if raw.startswith('[') and ']' in raw:
+        return raw[1:raw.index(']')]
+    return raw.split(':', 1)[0]
+
 class SuiteState:
     def __init__(self,cfg,profile_mgr=None,supervisor=None):
-        self.cfg=cfg; self.static=SUITE_DIR/'static'; self.data=Path(cfg.get('data_dir',DATA_DIR))
+        self.cfg=cfg; self.static=RESOURCE_DIR/'static'; self.data=Path(cfg.get('data_dir',DATA_DIR))
         self.cfg['data_dir']=str(self.data)
         self.cfg.setdefault('core_directory',str(self.data/'core'))
         self.profiles=profile_mgr or ProfileManager(self.data,cfg['profiles_dir'],cfg['runtime_home'])
@@ -35,8 +71,12 @@ class SuiteState:
         self.launch_task=None; self.starting_profile_id=None; self.diagnostics={}; self.detection_tasks={}
         self.outbound_bridge=None; self.engine_proxy_url=None
         self.last_switch=0
+        self._last_enforce_at=0
+        self.on_notify=None
         self.pending_imports={}
         self.auth_lock=asyncio.Lock();self.pending_mfa={};self.security_attempts={}
+        self.password_semaphore=asyncio.Semaphore(2);self.detection_lock=asyncio.Lock()
+        self.revoked_sessions={}
         self.protected_connections=set()
         self.discovery_enabled=cfg.get('discover_existing',supervisor is None)
         self.discovered=dict(binary=None,installations=[],configurations=[])
@@ -55,6 +95,17 @@ class SuiteState:
         self.updater=SuiteUpdater(self)
         from service_restart import ServiceRestart
         self.service_restart=ServiceRestart(self)
+    def is_local_mode(self):
+        return is_local_mode(self.cfg)
+
+    def revoke_session(self, token):
+        if not isinstance(token, str) or not token:
+            return
+        now = time.time()
+        self.revoked_sessions = {k: exp for k, exp in self.revoked_sessions.items() if exp > now}
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        self.revoked_sessions[digest] = now + 31 * 86400
+
     async def refresh_existing(self, import_logins=False):
         if not self.discovery_enabled:return
         from discovery import discover
@@ -73,7 +124,7 @@ class SuiteState:
                     try:await asyncio.to_thread(self.profiles.cli_credentials.ensure,spec)
                     except (OSError,ValueError) as error:self.last_error=str(error)
             if import_logins:self.initial_import_pending=True
-            if self.initial_import_pending and not self.updater.busy():
+            if self.initial_import_pending and not self.updater.busy() and not self.service_restart.busy():
                 imported=await asyncio.to_thread(self.profiles.import_installed_accounts_once,self.cfg.get('machine_name'))
                 self.initial_import_pending=False
                 if not self.active and imported:
@@ -109,6 +160,16 @@ class SuiteState:
                 self.native_requires_restart=bool(profile and (profile.get('proxy_id') or None)!=self.native_runtime_proxy_id)
             if self.active:self.loaded=self.active
             if self.cfg.get('native_logged_out'):self.login_environment_open=True
+            if (IS_WINDOWS and self.cfg.get('enforce_managed_launch') and self.native_requires_restart
+                    and self.active and not self.cfg.get('native_logged_out')
+                    and time.monotonic()-self._last_enforce_at>8):
+                self._last_enforce_at=time.monotonic()
+                logging.warning('检测到未携带绑定代理的 Antigravity 直连实例，正在自动拦截并通过绑定代理重启')
+                if callable(self.on_notify):
+                    try:self.on_notify('Antigravity Suite 代理守护','已拦截直连启动，正在通过绑定代理重新启动 Antigravity')
+                    except Exception:pass
+                try:self.request_start(self.active,restart=True,bypass_cooldown=True)
+                except ValueError:pass
         elif self._runtime_running is True or exits>self._runtime_exit_sequence:
             self.cfg['engine_stopped']=True;self.login_environment_open=False;self._auth_cache=None
             self.native_requires_restart=False;changed=True
@@ -157,7 +218,7 @@ class SuiteState:
                 finally:self.busy=False;self.supervisor.is_restarting=False
 
     async def sync_native_login(self, force=False):
-        if not self.discovery_enabled or self.updater.busy():return
+        if not self.discovery_enabled or self.updater.busy() or self.service_restart.busy():return
         observed=self.profiles.native_runtime.observe_login(force,self.sessions.state.get('working'))
         if not observed:return
         native=observed['native'];token=observed['token']
@@ -259,7 +320,7 @@ class SuiteState:
         item=self.proxies.get_proxy(p['proxy_id'])
         if not item: raise ValueError('绑定的代理不存在，请重新选择')
         return self.proxies.get_proxy_url(item)
-    def request_start(self, target, restart=False):
+    def request_start(self, target, restart=False, bypass_cooldown=False):
         if self.sessions.in_progress():raise ValueError('登录尚未结束，请完成或取消后再切换配置')
         target=self.profiles.native_runtime.resolve(target)
         if not self.profiles.get_profile(target): raise ValueError('档案不存在')
@@ -268,7 +329,7 @@ class SuiteState:
             if self.starting_profile_id==target: return
             raise ValueError('已有档案正在启动，请等待完成')
         if self.exit_task and not self.exit_task.done():raise ValueError('正在退出配置，请稍后重试')
-        if time.monotonic()-self.last_switch<4: raise ValueError('切换过于频繁，请等待几秒后重试')
+        if not bypass_cooldown and time.monotonic()-self.last_switch<4: raise ValueError('切换过于频繁，请等待几秒后重试')
         self.last_switch=time.monotonic()
         self.starting_profile_id=target
         async def launch():
@@ -309,11 +370,14 @@ class SuiteState:
                 else:
                     async with self.lock:
                         self.busy=True;self.supervisor.is_restarting=True
-                        await asyncio.to_thread(self.supervisor.stop_antigravity)
-                        await self.session_ops.start_empty(self.session_ops.runtime(create=True))
-                        self.cfg['login_environment']=True;self.persist()
+                        try:
+                            await asyncio.to_thread(self.supervisor.stop_antigravity)
+                            await self.session_ops.start_empty(self.session_ops.runtime(create=True))
+                            self.cfg['login_environment']=True;self.persist()
+                        finally:
+                            self.busy=False;self.supervisor.is_restarting=False
             except Exception as error:self.last_error=str(error)
-            finally:self.busy=False;self.supervisor.is_restarting=False;self.opening_login=False
+            finally:self.opening_login=False
         self.launch_task=asyncio.create_task(launch())
     async def activate(self,target):
         p=self.profiles.get_profile(target)
@@ -425,15 +489,22 @@ class SuiteState:
                     starting_profile_id=self.starting_profile_id,diagnostics=self.diagnostics,
                     privacy=dict(enabled=True,browser_external_connections='blocked',client_ip_headers='removed',profile_homes='shared'),
                     history=self.profiles.history.summary(),
-                    common_runtime=self.profiles.native_runtime.status(),suite_version=(SUITE_DIR/'VERSION').read_text().strip(),
+                    common_runtime=self.profiles.native_runtime.status(),suite_version=((RESOURCE_DIR/'VERSION') if (RESOURCE_DIR/'VERSION').is_file() else (SUITE_DIR/'VERSION')).read_text(encoding='utf-8').strip(),
                     native_session=dict(state='logged_out' if self.cfg.get('native_logged_out') else 'logged_in' if p else 'unknown'),
                     login_sessions=self.sessions.status(),exit_state=self.exit_state,
                     login_environment_ready=self.login_environment_open and bool(port),
                     opening_login=self.opening_login,
                     logout_protection=self.session_ops.desktop_status,
+                    local_mode=is_local_mode(self.cfg),
+                    enforce_managed_launch=bool(self.cfg.get('enforce_managed_launch', False)),
+                    overlay_enabled=bool(self.cfg.get('overlay_enabled', False)),
+                    platform='windows' if IS_WINDOWS else 'linux',
+                    tun_interfaces=detect_tun_interfaces() if IS_WINDOWS else [],
                     profiles=self.profiles.list_profiles(),proxies=[self.proxies.public_proxy(p) for p in self.proxies.list_proxies()],system=system_memory())
 
 def system_memory():
+    if IS_WINDOWS:
+        return win_memory_info()
     try:
         mem={line.split(':')[0]:int(line.split(':')[1].split()[0]) for line in Path('/proc/meminfo').read_text().splitlines()}
         return dict(mem_total='%dMB'%(mem['MemTotal']//1024),mem_used='%dMB'%((mem['MemTotal']-mem['MemAvailable'])//1024),swap_total='%dMB'%(mem['SwapTotal']//1024),swap_used='%dMB'%((mem['SwapTotal']-mem['SwapFree'])//1024))
@@ -443,13 +514,21 @@ def session_token(cfg):
     text=cfg['auth_user']+'.'+str(int(time.time()))
     return text+'.'+hmac.new(cfg['session_secret'].encode(),text.encode(),hashlib.sha256).hexdigest()
 
-def valid_session(token,cfg):
+def valid_session(token,cfg,revoked=None):
     try:
+        if not isinstance(token,str): return False
+        if revoked:
+            digest=hashlib.sha256(token.encode()).hexdigest()
+            exp=revoked.get(digest)
+            if exp and exp>time.time(): return False
         user,stamp,sig=token.rsplit('.',2)
-        age=time.time()-int(stamp)
+        issued=int(stamp)
+        age=time.time()-issued
+        not_before=int(cfg.get('session_not_before',0) or 0)
+        if not_before and issued<not_before: return False
         text=user+'.'+stamp
         expected=hmac.new(cfg['session_secret'].encode(),text.encode(),hashlib.sha256).hexdigest()
-        return user==cfg['auth_user'] and 0<=age<30*86400 and hmac.compare_digest(sig,expected)
+        return hmac.compare_digest(user,cfg['auth_user']) and 0<=age<30*86400 and hmac.compare_digest(sig,expected)
     except (ValueError,TypeError,AttributeError): return False
 
 def secure_cookie(request,cfg):
@@ -463,14 +542,22 @@ def secure_cookie(request,cfg):
 @web.middleware
 async def guard(request,handler):
     s=request.app['state']
+    local_access=is_local_mode(s.cfg) and request.remote in ('127.0.0.1','::1')
+    if local_access and _host_without_port(request.host) not in LOOPBACK_HOSTS:
+        return web.json_response({'ok':False,'error':'本地模式仅允许通过本机回环地址访问'},status=403)
     public=request.path in ('/__suite/api/login','/__suite/api/auth/google/callback','/__suite/native/control')
-    authenticated=valid_session(request.cookies.get('ag_session'),s.cfg)
+    authenticated=local_access or valid_session(request.cookies.get('ag_session'),s.cfg,s.revoked_sessions)
     if not public and not authenticated:
         if request.path=='/' and request.method=='GET': return web.FileResponse(s.static/'login.html',headers={'Cache-Control':'no-store'})
         return web.json_response({'ok':False,'error':'未登录'},status=401)
-    if request.path.startswith('/__suite/api/') and request.method not in ('GET','HEAD','OPTIONS'):
+    is_ws=request.headers.get('Upgrade','').lower()=='websocket'
+    if request.method not in ('GET','HEAD','OPTIONS') or is_ws:
         origin=request.headers.get('Origin')
-        if origin and urlsplit(origin).netloc!=request.host: return web.json_response({'ok':False,'error':'请求来源不匹配'},status=403)
+        if origin and urlsplit(origin).netloc!=request.host:
+            return web.json_response({'ok':False,'error':'请求来源不匹配'},status=403)
+        if request.headers.get('Sec-Fetch-Site','').lower()=='cross-site':
+            return web.json_response({'ok':False,'error':'已阻止跨站请求'},status=403)
+    if request.path.startswith('/__suite/api/') and request.method not in ('GET','HEAD','OPTIONS'):
         if s.updater.busy() and request.path not in ('/__suite/api/system/update/check','/__suite/api/system/update/start','/__suite/api/login','/__suite/api/logout'):
             return web.json_response(dict(ok=False,error='项目正在更新，请等待完成后再修改配置或启动 IDE'),status=409)
         if s.service_restart.busy() and request.path not in ('/__suite/api/system/service-restart','/__suite/api/login','/__suite/api/logout'):
@@ -502,30 +589,31 @@ async def api(request):
     def require_proxy(px):
         if px and not s.proxies.get_proxy(px): raise ValueError('代理不存在')
     if path=='login' and method=='POST':
-        ip=request.remote or 'unknown'; now=time.monotonic()
-        attempts=[t for t in s.login_attempts.get(ip,[]) if now-t<60]
-        s.login_attempts[ip]=attempts
+        ip=client_ip(request, s.cfg); now=time.monotonic()
+        s.login_attempts={k:[t for t in v if now-t<60] for k,v in s.login_attempts.items() if any(now-t<60 for t in v)}
+        attempts=s.login_attempts.setdefault(ip,[])
         if len(attempts)>=10: return web.json_response({'ok':False,'error':'尝试次数过多，请稍后重试'},status=429)
+        # Reserve an attempt slot before awaiting off-thread PBKDF2 to prevent concurrent burst bypass.
+        attempts.append(now)
         user=d.get('username','').strip(); password=d.get('password','')
+        if not isinstance(password,str) or len(password)>1024:
+            return web.json_response({'ok':False,'error':'用户名或密码错误'},status=401)
         checked_hash=s.cfg['auth_password_hash']
-        valid=await asyncio.to_thread(check_password,password,checked_hash)
-        if user!=s.cfg['auth_user'] or not valid:
-            attempts.append(now)
+        async with s.password_semaphore:
+            valid=await asyncio.to_thread(check_password,password,checked_hash)
+        if not hmac.compare_digest(user,s.cfg['auth_user']) or not valid:
             return web.json_response({'ok':False,'error':'用户名或密码错误'},status=401)
         async with s.auth_lock:
             # Password settings can change while the hash is checked off-thread.
-            if user!=s.cfg['auth_user'] or checked_hash!=s.cfg['auth_password_hash']:
-                attempts.append(now)
+            if not hmac.compare_digest(user,s.cfg['auth_user']) or checked_hash!=s.cfg['auth_password_hash']:
                 return web.json_response(dict(ok=False,error='用户名或密码错误'),status=401)
             if s.cfg.get('mfa_enabled'):
                 from two_factor import check_factor
                 code=d.get('code','')
                 if not code:
-                    attempts.append(now)
                     return web.json_response(dict(ok=False,mfa_required=True,error='请输入验证器验证码，也可使用一条恢复码'),status=401)
                 factor=check_factor(s.cfg,code)
                 if factor is None:
-                    attempts.append(now)
                     return web.json_response(dict(ok=False,mfa_required=True,error='验证码或恢复码不正确，可能已使用或设备时间不一致'),status=401)
                 from security_api import commit_security
                 commit_security(s,factor)
@@ -534,6 +622,7 @@ async def api(request):
         response.set_cookie('ag_session',session_token(s.cfg),httponly=True,samesite='Lax',secure=secure_cookie(request,s.cfg),max_age=30*86400,path='/')
         return response
     if path=='logout' and method=='POST':
+        s.revoke_session(request.cookies.get('ag_session'))
         response=ok(); response.del_cookie('ag_session',path='/'); return response
     if path=='status' and method=='GET':
         await s.refresh_runtime_status()
@@ -632,18 +721,21 @@ async def api(request):
             s.prune_imports()
             if len(s.pending_imports)>=16:raise ValueError('待导入文件过多，请完成已有导入后重试')
             temporary=s.data/'.pending-imports';temporary.mkdir(parents=True,exist_ok=True,mode=0o700)
-            fd,name=tempfile.mkstemp(dir=temporary,prefix='profile-',suffix='.tar.gz');os.close(fd)
-            file=Path(name)
-            try:
-                await save_profile_upload(request,file,max_bytes=4*1024*1024 if source!='suite' else 512*1024*1024)
-                if source=='suite':info=await asyncio.to_thread(s.profiles.inspect_import,file)
-                else:
-                    from external_import import preview_external
-                    info=await asyncio.to_thread(preview_external,file,source)
-                token=secrets.token_urlsafe(32)
+        fd,name=tempfile.mkstemp(dir=temporary,prefix='profile-',suffix='.tar.gz');os.close(fd)
+        file=Path(name)
+        try:
+            await save_profile_upload(request,file,max_bytes=4*1024*1024 if source!='suite' else 512*1024*1024)
+            if source=='suite':info=await asyncio.to_thread(s.profiles.inspect_import,file)
+            else:
+                from external_import import preview_external
+                info=await asyncio.to_thread(preview_external,file,source)
+            token=secrets.token_urlsafe(32)
+            async with s.lock:
+                s.prune_imports()
+                if len(s.pending_imports)>=16:raise ValueError('待导入文件过多，请完成已有导入后重试')
                 s.pending_imports[token]=dict(path=str(file),source=source,session=request.cookies.get('ag_session'),expires_at=time.time()+600,has_proxy=info['has_proxy'],has_history=info.get('has_history',False))
-            except Exception:
-                file.unlink(missing_ok=True);raise
+        except Exception:
+            file.unlink(missing_ok=True);raise
         return ok(import_token=token,**info)
     if path=='profiles/import/confirm' and method=='POST':
         include_proxy=d.get('include_proxy',False)
@@ -656,7 +748,7 @@ async def api(request):
         async with s.lock:
             s.prune_imports()
             token=d.get('import_token');item=s.pending_imports.get(token)
-            if not item or item['session']!=request.cookies.get('ag_session'):raise ValueError('导入预览已失效，请重新选择文件')
+            if not item or not _session_cookie_matches(item['session'],request.cookies.get('ag_session')):raise ValueError('导入预览已失效，请重新选择文件')
             source=item.get('source','suite')
             imported={}
             if source=='suite':
@@ -677,7 +769,7 @@ async def api(request):
     if path=='profiles/import/cancel' and method=='POST':
         async with s.lock:
             token=d.get('import_token');item=s.pending_imports.get(token)
-            if item and item['session']==request.cookies.get('ag_session'):
+            if item and _session_cookie_matches(item['session'],request.cookies.get('ag_session')):
                 Path(item['path']).unlink(missing_ok=True);s.pending_imports.pop(token,None)
         return ok()
     if path=='profiles/import' and method=='POST':
@@ -693,6 +785,7 @@ async def api(request):
         p_id=request.query.get('id'); s.profiles.profile_dir(p_id)
         format=request.query.get('format','suite')
         if format not in ('suite','cpa','sub2api'):raise ValueError('不支持的导出格式')
+        export_tmp=None;export_file=None;json_data=None
         async with s.lock:
             await s.ensure_switch_allowed()
             include_proxy=format=='suite' and request.query.get('include_proxy')=='1'
@@ -706,15 +799,32 @@ async def api(request):
             if format!='suite':
                 from external_import import export_external
                 exported=await asyncio.to_thread(export_external,s.profiles,p_id,format)
-                data=json.dumps(exported,ensure_ascii=False,indent=2).encode('utf-8')
+                json_data=json.dumps(exported,ensure_ascii=False,indent=2).encode('utf-8')
             else:
-                with tempfile.TemporaryDirectory() as tmp:
-                    file=Path(tmp)/'profile.tar.gz'
-                    await asyncio.to_thread(s.profiles.export_profile,p_id,file,node,include_history)
-                    data=await asyncio.to_thread(file.read_bytes)
+                export_tmp=tempfile.TemporaryDirectory(prefix='agy-export-')
+                export_file=Path(export_tmp.name)/'profile.tar.gz'
+                try:
+                    await asyncio.to_thread(s.profiles.export_profile,p_id,export_file,node,include_history)
+                except Exception:
+                    export_tmp.cleanup();raise
         suffix='tar.gz' if format=='suite' else 'json'
         content_type='application/gzip' if format=='suite' else 'application/json'
-        return web.Response(body=data,content_type=content_type,headers={'Content-Disposition':'attachment; filename="%s_%s.%s"'%(format,p_id,suffix),'Cache-Control':'no-store'})
+        headers={'Content-Disposition':'attachment; filename="%s_%s.%s"'%(format,p_id,suffix),'Cache-Control':'no-store'}
+        if json_data is not None:
+            return web.Response(body=json_data,content_type=content_type,headers=headers)
+        try:
+            headers['Content-Length']=str(export_file.stat().st_size)
+            response=web.StreamResponse(status=200,headers={**headers,'Content-Type':content_type})
+            await response.prepare(request)
+            with export_file.open('rb') as stream:
+                while True:
+                    chunk=await asyncio.to_thread(stream.read,65536)
+                    if not chunk:break
+                    await response.write(chunk)
+            await response.write_eof()
+            return response
+        finally:
+            if export_tmp is not None:export_tmp.cleanup()
     if path=='proxies':
         if method=='GET': return web.json_response([{k:v for k,v in p.items() if k!='password'} for p in s.proxies.list_proxies()])
         if method=='POST':
@@ -815,6 +925,37 @@ async def api(request):
         if s.cfg.get('native_logged_out') or (not s.active and not s.cfg.get('default_profile_id')):s.request_open_login()
         else:s.request_start(s.active or s.cfg.get('default_profile_id'))
         return web.json_response(dict(ok=True,status='starting'),status=202)
+    if path=='system/focus' and method=='POST':
+        proc=s.supervisor.process
+        focused=False
+        if proc and proc.poll() is None and getattr(proc,'pid',None):
+            focused=await asyncio.to_thread(focus_process_window,proc.pid)
+        return ok(focused=focused,running=bool(proc and proc.poll() is None))
+    if path=='system/windows-guard':
+        if not IS_WINDOWS:raise ValueError('该设置仅支持 Windows 本地模式')
+        from platform_support.win_shortcuts import restore_shortcuts, shortcut_status, takeover_shortcuts
+        if method=='GET':
+            sc=await asyncio.to_thread(shortcut_status,s.data,s.cfg.get('antigravity_bin'))
+            return ok(enforce_managed_launch=bool(s.cfg.get('enforce_managed_launch',False)),
+                      overlay_enabled=bool(s.cfg.get('overlay_enabled',False)),shortcuts=sc)
+        if method=='POST':
+            async with s.lock:
+                changed=False
+                if 'enforce_managed_launch' in d:
+                    s.cfg['enforce_managed_launch']=bool(d['enforce_managed_launch']);changed=True
+                if 'overlay_enabled' in d:
+                    s.cfg['overlay_enabled']=bool(d['overlay_enabled']);changed=True
+                if changed:s.persist()
+                action=d.get('shortcuts')
+                sc_result=None
+                if action=='takeover':
+                    sc_result=await asyncio.to_thread(takeover_shortcuts,s.data,SUITE_DIR,s.cfg.get('antigravity_bin'),
+                        port=s.cfg.get('listen_port'))
+                elif action=='restore':
+                    sc_result=await asyncio.to_thread(restore_shortcuts,s.data)
+            sc=await asyncio.to_thread(shortcut_status,s.data,s.cfg.get('antigravity_bin'))
+            return ok(enforce_managed_launch=bool(s.cfg.get('enforce_managed_launch',False)),
+                      overlay_enabled=bool(s.cfg.get('overlay_enabled',False)),shortcuts=sc,action_result=sc_result)
     if path=='system/service-restart/status' and method=='GET':return ok(**s.service_restart.status())
     if path=='system/service-restart' and method=='POST':
         return web.json_response(dict(ok=True,**await s.service_restart.start()),status=202)
@@ -834,7 +975,9 @@ async def api(request):
                     from security_api import verify_current
                     updates.update(await verify_current(s,request,d))
                     updates['session_secret']=secrets.token_hex(32)
-                if password:updates['auth_password_hash']=await asyncio.to_thread(hash_password,password)
+                if password:
+                    updates['auth_password_hash']=await asyncio.to_thread(hash_password,password)
+                    (s.data/'initial-credentials.txt').unlink(missing_ok=True)
                 changed=int(port)!=s.cfg['listen_port'];updates.update(listen_port=int(port),auth_user=changed_user)
                 commit_security(s,updates,keep_transport=request.transport)
             return ok(restart_required=changed)
@@ -933,7 +1076,9 @@ async def page(request):
 
 async def resources(app):
     s=app['state']
-    s.http=aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=256,limit_per_host=0,enable_cleanup_closed=True),
+    connector_kwargs=dict(limit=256,limit_per_host=0)
+    if sys.version_info<(3,12,7):connector_kwargs['enable_cleanup_closed']=True
+    s.http=aiohttp.ClientSession(connector=aiohttp.TCPConnector(**connector_kwargs),
                                  timeout=aiohttp.ClientTimeout(total=None,sock_connect=10),
                                  auto_decompress=False,cookie_jar=aiohttp.DummyCookieJar(),trust_env=False)
     s.stream_http=aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=64),timeout=aiohttp.ClientTimeout(total=None,sock_connect=10),

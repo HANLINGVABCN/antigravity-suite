@@ -57,7 +57,7 @@ def test_verified_archive_requires_matching_version_and_returns_file_checksums(t
 
 def test_actual_public_source_layout_is_accepted_including_systemd_example(tmp_path):
     root=Path(__file__).parents[1];archive=tmp_path/'actual-public-source.zip'
-    folders=['static','docs','examples','tests','tools','systemd','.github']
+    folders=['static','docs','examples','tests','tools','systemd','.github','platform_support','packaging']
     files=[p for p in root.iterdir() if p.is_file() and p.suffix not in {'.zip','.gz'}]
     files+=[p for folder in folders for p in (root/folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts]
     with zipfile.ZipFile(archive,'w') as package:
@@ -95,7 +95,7 @@ def test_update_worker_replaces_source_env_preserves_password_mfa_ids_nodes_and_
     os.utime(stale_old,(100,100));os.utime(stale_mid,(200,200))
     calls=[]
     run_update(plan,service=lambda spec,action:calls.append(action),health=lambda plan,version:None,build=build)
-    status=json.loads(Path(plan['state_file']).read_text())
+    status=json.loads(Path(plan['state_file']).read_text(encoding='utf-8'))
     assert status['phase']=='success' and calls==['stop','start']
     assert (Path(plan['live'])/'VERSION').read_text()=='0.8.0'
     assert (Path(plan['live'])/'.venv/new').is_file()
@@ -117,7 +117,7 @@ def test_failed_new_service_rolls_back_source_environment_and_preserves_data(tmp
     def health(plan,version):
         if version=='0.8.0':raise RuntimeError('intentional new version failure with private-secret')
     run_update(plan,service=lambda spec,action:calls.append(action),health=health,build=build)
-    status=json.loads(Path(plan['state_file']).read_text());live=Path(plan['live'])
+    status=json.loads(Path(plan['state_file']).read_text(encoding='utf-8'));live=Path(plan['live'])
     assert status['phase']=='error' and status['rollback_succeeded'] and calls==['stop','start','stop','start']
     assert (live/'VERSION').read_text()=='0.7.0' and (live/'server.py').read_text()=='# original'
     assert (live/'.venv/original').is_file() and not (live/'update_worker.py').exists()
@@ -129,7 +129,7 @@ def test_dependency_failure_keeps_service_and_source_running_without_stop(tmp_pa
     plan,_=update_fixture(tmp_path);calls=[]
     def fail(plan):raise RuntimeError('dependency failure')
     run_update(plan,service=lambda spec,action:calls.append(action),build=fail)
-    status=json.loads(Path(plan['state_file']).read_text())
+    status=json.loads(Path(plan['state_file']).read_text(encoding='utf-8'))
     assert status['phase']=='error' and calls==[]
     assert (Path(plan['live'])/'.venv/original').is_file()
     assert not (Path(plan['data'])/'updates/update.lock').exists()
@@ -194,7 +194,7 @@ def test_verified_release_preparation_and_repeated_click_submit_only_one_worker(
         assert first['job']['job_id']==second['job']['job_id']
         await updater.task
         assert len(calls)==1
-        plan=json.loads(Path(calls[0][3]).read_text())
+        plan=json.loads(Path(calls[0][3]).read_text(encoding='utf-8'))
         assert plan['version']=='99.0.0' and plan['files']['server.py']
         assert (Path(plan['job_dir'])/'update_worker.py').is_file()
         assert updater.job_status()['phase']=='verifying'
@@ -230,7 +230,7 @@ def test_unchanged_requirements_reuses_existing_venv_and_resumes_active_profile(
     run_update(plan,service=lambda spec,action:calls.append(action),health=lambda plan,version:None,
                build=lambda plan:pytest.fail('unchanged requirements must reuse existing .venv'),
                reuse_check=lambda p:can_reuse_environment(p,runner=lambda *a,**kw:None))
-    status=json.loads(Path(plan['state_file']).read_text())
+    status=json.loads(Path(plan['state_file']).read_text(encoding='utf-8'))
     assert status['phase']=='success' and calls==['stop','start']
     assert (live/'.venv/original').is_file()
     saved_cfg=json.loads((data/'config.json').read_text(encoding='utf-8'))
@@ -253,13 +253,13 @@ def test_updater_records_running_profile_for_resume_and_skips_when_stopped(tmp_p
         import suite_updater
         monkeypatch.setattr(suite_updater,'launch_worker',lambda *args:launched.append(args))
         await state.updater.start();await state.updater.task
-        plan=json.loads(Path(launched[0][3]).read_text())
+        plan=json.loads(Path(launched[0][3]).read_text(encoding='utf-8'))
         assert plan['resume_profile_id']==p['id']
         # When engine is stopped, updater must not record a resume profile.
         (state.updater.root/'update.lock').unlink(missing_ok=True)
         atomic_json(state.updater.status_file,dict(phase='idle'))
         state.supervisor.stop_antigravity()
         await state.updater.start();await state.updater.task
-        plan2=json.loads(Path(launched[1][3]).read_text())
+        plan2=json.loads(Path(launched[1][3]).read_text(encoding='utf-8'))
         assert plan2['resume_profile_id'] is None
     asyncio.run(scenario())

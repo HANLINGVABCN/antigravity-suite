@@ -35,8 +35,8 @@ def resolve_registration(cfg):
     if identifier:
         return identifier, secret
     root = Path(cfg.get('antigravity_bin', '/opt/Antigravity/antigravity')).parent
-    for name in ['resources/bin/language_server', 'resources/bin/language_server_linux_x64',
-                 'resources/bin/language_server_linux_arm']:
+    for name in ['resources/bin/language_server', 'resources/bin/language_server.exe',
+                 'resources/bin/language_server_linux_x64', 'resources/bin/language_server_linux_arm']:
         path = root / name
         if not path.is_file():
             continue

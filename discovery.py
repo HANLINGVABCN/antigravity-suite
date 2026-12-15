@@ -5,12 +5,25 @@ import platform
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
+from platform_support.fs import is_trusted_root_binary
+from platform_support.win32 import (
+    validate_pe_binary,
+    win_config_dir_for,
+    win_discover,
+    win_engine_processes,
+    win_process_info,
+)
+
+IS_WINDOWS = sys.platform == 'win32'
 SESSION_KEYS=('DISPLAY','XAUTHORITY','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','WAYLAND_DISPLAY')
 
 
 def process_info(pid,proc_root=Path('/proc')):
+    if IS_WINDOWS and Path(proc_root) == Path('/proc'):
+        return win_process_info(pid)
     path=Path(proc_root)/str(pid)
     try:
         stat=(path/'stat').read_text();tail=stat[stat.rfind(')')+2:].split()
@@ -33,6 +46,8 @@ def process_info(pid,proc_root=Path('/proc')):
 
 
 def engine_processes(proc_root=Path('/proc')):
+    if IS_WINDOWS and Path(proc_root) == Path('/proc'):
+        return win_engine_processes()
     result=[]
     if not Path(proc_root).is_dir():return result
     for path in Path(proc_root).iterdir():
@@ -44,6 +59,11 @@ def engine_processes(proc_root=Path('/proc')):
 
 
 def config_dir_for(item):
+    if IS_WINDOWS and (
+        str(item.get('executable', '')).lower().endswith('.exe')
+        or item.get('env', {}).get('APPDATA')
+    ):
+        return win_config_dir_for(item)
     args=item['args']
     for index,arg in enumerate(args):
         if arg.startswith('--user-data-dir='):return Path(arg.split('=',1)[1]).resolve()
@@ -52,10 +72,18 @@ def config_dir_for(item):
     return (Path(item['env'].get('XDG_CONFIG_HOME',str(home/'.config')))/'Antigravity').resolve()
 
 
-def validate_binary(path,check_libraries=True):
+def validate_binary(path,check_libraries=True,managed_dir=None):
     path=Path(path)
     report=dict(path=str(path),usable=False,reason='没有可执行的反重力本体')
-    if not path.is_file() or not os.access(path,os.X_OK):return report
+    if not path.is_file():return report
+    try:
+        with path.open('rb') as probe:
+            magic=probe.read(4)
+    except OSError:
+        report['reason']='无法验证本体可用性';return report
+    if magic[:2]==b'MZ':
+        return validate_pe_binary(path)
+    if not os.access(path,os.X_OK):return report
     resolved=path.resolve();report['path']=str(resolved)
     if not (resolved.parent/'resources/app.asar').is_file():
         report['reason']='缺少本体资源文件';return report
@@ -66,6 +94,9 @@ def validate_binary(path,check_libraries=True):
         expected={'x86_64':62,'amd64':62,'aarch64':183,'arm64':183}.get(platform.machine().lower())
         if expected is not None and machine!=expected:report['reason']='本体架构与服务器不匹配';return report
         if check_libraries and shutil.which('ldd'):
+            # Never invoke glibc ldd as root on a user-writable untrusted binary.
+            if not is_trusted_root_binary(resolved, managed_dir):
+                report['reason']='本体路径不属于受信任的系统或套件目录，已拒绝以特权身份验证';return report
             result=subprocess.run(['ldd',str(resolved)],capture_output=True,text=True,timeout=8)
             if 'not found' in result.stdout:report['reason']='本体运行库不完整';return report
         report.update(usable=True,reason='发现可执行本体、资源和匹配的运行架构')
@@ -74,14 +105,16 @@ def validate_binary(path,check_libraries=True):
 
 
 def discover(cfg,proc_root=Path('/proc'),home_candidates=None,binary_candidates=None):
+    if IS_WINDOWS and Path(proc_root) == Path('/proc') and binary_candidates is None:
+        return win_discover(cfg, home_candidates=home_candidates, binary_candidates=None)
     engines=engine_processes(proc_root)
     data=Path(cfg.get('data_dir',Path(cfg['runtime_home']).parent)).resolve()
     managed=Path(cfg.get('core_directory',data/'core')).resolve()
-    candidates=[Path(p['executable']) for p in engines]
+    candidates=[Path(p['executable']) for p in engines if is_trusted_root_binary(p['executable'], managed)]
     candidates+=([Path(p) for p in binary_candidates] if binary_candidates is not None else
         [Path(cfg['antigravity_bin']),Path('/opt/Antigravity/antigravity'),Path('/opt/antigravity/antigravity'),Path('/usr/share/antigravity/antigravity')])
     command=shutil.which('antigravity')
-    if command:candidates.append(Path(command))
+    if command and is_trusted_root_binary(command, managed):candidates.append(Path(command))
     reports=[];seen=set()
     for path in candidates:
         key=str(path.resolve())

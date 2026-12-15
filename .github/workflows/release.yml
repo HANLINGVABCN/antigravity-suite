@@ -18,6 +18,10 @@ jobs:
   release:
     name: Build and publish release
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      published: ${{ steps.meta.outputs.exists != 'true' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -73,4 +77,53 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ steps.meta.outputs.tag }}"
-          gh release create "${tag}"             "dist/antigravity-suite-${tag}-source.zip"             "dist/antigravity-suite-${tag}-source.zip.sha256"             --target "${GITHUB_SHA}"             --title "${tag}"             --notes-file "dist/release-notes.md"
+          gh release create "${tag}" \
+            "dist/antigravity-suite-${tag}-source.zip" \
+            "dist/antigravity-suite-${tag}-source.zip.sha256" \
+            --target "${GITHUB_SHA}" \
+            --title "${tag}" \
+            --notes-file "dist/release-notes.md"
+
+  windows_release:
+    name: Build and attach Windows x64 packages
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-windows.txt
+
+      - name: Install Windows build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-windows.txt pyinstaller
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') -and -not (Get-Command ISCC -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build portable ZIP, setup EXE and run smoke test
+        run: python tools/build_windows_package.py --output dist --smoke-test
+
+      - name: Upload Windows packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.release.outputs.tag }}"
+          gh release upload $tag `
+            "dist/AntigravitySuite-${tag}-win64-portable.zip" `
+            "dist/AntigravitySuite-${tag}-win64-portable.zip.sha256" `
+            "dist/AntigravitySuite-${tag}-win64-setup.exe" `
+            "dist/AntigravitySuite-${tag}-win64-setup.exe.sha256" `
+            --clobber

@@ -228,14 +228,22 @@ class ProxyManager:
 
         proxy_url = self.get_proxy_url(p)
         start_t = time.time()
+        run_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
+        if os.name == 'nt' and hasattr(subprocess, 'CREATE_NO_WINDOW'):
+            run_kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
         try:
-            # Use curl for robust test supporting socks5/http
-            cmd = [
-                "curl", "-fsS", "-m", "7", "--noproxy", "",
-                "--proxy", proxy_url,
-                "https://api.ipify.org?format=json"
-            ]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
+            # Pass authenticated proxy URLs via curl stdin config (-K -) so passwords never appear in argv /proc/cmdline.
+            if p.get("password"):
+                escaped = proxy_url.replace("\\", "\\\\").replace('"', '\\"')
+                cmd = ["curl", "-fsS", "-m", "7", "--noproxy", "", "-K", "-", "https://api.ipify.org?format=json"]
+                res = subprocess.run(cmd, input=f'proxy = "{escaped}"\n', **run_kwargs)
+            else:
+                cmd = [
+                    "curl", "-fsS", "-m", "7", "--noproxy", "",
+                    "--proxy", proxy_url,
+                    "https://api.ipify.org?format=json"
+                ]
+                res = subprocess.run(cmd, **run_kwargs)
             latency = int((time.time() - start_t) * 1000)
             if res.returncode == 0 and res.stdout:
                 data = json.loads(res.stdout)
@@ -247,5 +255,28 @@ class ProxyManager:
             else:
                 err = res.stderr.strip() or "连接超时或无响应"
                 return {"ok": False, "error": err, "latency_ms": latency}
+        except FileNotFoundError:
+            return self._test_proxy_python(proxy_url, start_t)
         except Exception as e:
             return {"ok": False, "error": str(e), "latency_ms": 0}
+
+    @staticmethod
+    def _test_proxy_python(proxy_url, start_t):
+        import asyncio
+        import aiohttp
+        from outbound_proxy import OutboundProxy
+
+        async def probe():
+            async with OutboundProxy(proxy_url) as bridge, aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=7), trust_env=False
+            ) as client:
+                async with client.get("https://api.ipify.org?format=json", proxy=bridge.url) as response:
+                    if response.status != 200:
+                        return {"ok": False, "error": f"HTTP {response.status}", "latency_ms": int((time.time() - start_t) * 1000)}
+                    data = await response.json()
+                    return {"ok": True, "ip": data.get("ip", "未知IP"), "latency_ms": int((time.time() - start_t) * 1000)}
+
+        try:
+            return asyncio.run(probe())
+        except Exception as e:
+            return {"ok": False, "error": str(e), "latency_ms": int((time.time() - start_t) * 1000)}

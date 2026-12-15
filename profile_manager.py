@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from config import atomic_json
 from shared_history import SharedHistory
 
-IGNORE = {'SingletonLock', 'SingletonSocket', 'SingletonCookie', 'Crashpad'}
+IGNORE = {'SingletonLock', 'SingletonSocket', 'SingletonCookie', 'Crashpad', 'lockfile', '.updaterId'}
 def safe_copytree(src, dst, exclude=()):
     root=Path(src)
     def ignore(path, names):
@@ -327,8 +327,10 @@ class ProfileManager:
                 if proxy is not None:
                     atomic_json(folder/'proxy.json',proxy);archive.add(folder/'proxy.json',arcname='profile/proxy.json')
                 if include_history:
+                    def _no_links(info):
+                        return None if (info.issym() or info.islnk()) else info
                     for name in ('conversations','brain'):
-                        archive.add(self.history.root/name,arcname='profile/shared-history/'+name)
+                        archive.add(self.history.root/name,arcname='profile/shared-history/'+name,filter=_no_links)
                     snapshot=folder/'conversation_summaries.db'
                     if self.history.backup_database(snapshot):archive.add(snapshot,arcname='profile/shared-history/'+snapshot.name)
         return output_path

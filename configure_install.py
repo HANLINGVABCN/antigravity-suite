@@ -157,7 +157,10 @@ def check_listen_port(plan, data_dir):
     try:
         for family,kind,proto,_,address in socket.getaddrinfo(host,port,type=socket.SOCK_STREAM):
             with socket.socket(family,kind,proto) as listener:
-                listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                if sys.platform == 'win32' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 listener.bind(address)
     except OSError as error:
         raise ValueError('监听地址或端口无法使用，请检查地址和占用情况后重新选择端口') from error
@@ -178,6 +181,12 @@ def show_summary(plan, cfg):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description='后台安装配置向导；已有账号密码和验证器始终保留')
     parser.add_argument('--data-dir', type=Path, default=DATA_DIR, help='私有数据目录')
     parser.add_argument('--non-interactive', action='store_true', help='首次使用默认端口/admin/随机密码；已有配置保持原值')

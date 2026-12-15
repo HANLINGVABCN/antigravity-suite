@@ -1,4 +1,5 @@
 """Detached, standard-library update worker; survives the management service restart."""
+import errno
 import hashlib
 import hmac
 import json
@@ -15,6 +16,26 @@ from pathlib import Path
 from service_control import control
 
 METADATA_FILES=('config.json','profiles.json','proxies.json','shared-native-runtime.json','login-session-state.json')
+
+
+def _same_mount(left, right):
+    try:
+        return os.stat(left).st_dev == os.stat(right).st_dev
+    except OSError:
+        return False
+
+
+def _move_dir(src, dst):
+    src, dst = Path(src), Path(dst)
+    try:
+        os.replace(src, dst)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst, symlinks=True)
+        shutil.rmtree(src)
 
 
 def atomic(path,value):
@@ -81,7 +102,13 @@ def replace_file(source,target):
 
 
 def build_environment(plan,runner=subprocess.run):
-    environment=Path(plan['job_dir'])/'environment'
+    live=Path(plan['live']).resolve()
+    job_dir=Path(plan['job_dir']).resolve()
+    if live.is_dir() and not _same_mount(live, job_dir):
+        environment=live/('.venv-staging-'+plan['job_id'])
+    else:
+        environment=job_dir/'environment'
+    if environment.exists():shutil.rmtree(environment)
     base=getattr(sys,'_base_executable',sys.executable)
     try:
         runner([base,'-m','venv',str(environment)],check=True,capture_output=True,timeout=120)
@@ -136,6 +163,7 @@ def _set_resume_profile(data_dir,profile_id):
 
 def prune_update_artifacts(plan,keep=2):
     job=Path(plan['job_dir']).resolve()
+    live=Path(plan['live']).resolve()
     updates_root=Path(plan['data']).resolve()/'updates'
     for rel in ('source.zip','source.zip.sha256','source','previous-environment'):
         target=job/rel
@@ -143,6 +171,11 @@ def prune_update_artifacts(plan,keep=2):
             if target.is_dir() and not target.is_symlink():shutil.rmtree(target)
             elif target.exists() or target.is_symlink():target.unlink()
         except OSError:pass
+    for pattern in ('.venv-staging-*','.venv-previous-*'):
+        for leftover in live.glob(pattern):
+            try:
+                if leftover.is_dir() and not leftover.is_symlink():shutil.rmtree(leftover,ignore_errors=True)
+            except OSError:pass
     if not updates_root.is_dir():return
     try:
         dirs=[entry for entry in updates_root.iterdir() if entry.is_dir() and not entry.is_symlink()]
@@ -156,14 +189,14 @@ def run_update(plan,service=control,health=check_running,build=build_environment
     os.umask(0o077)
     live=Path(plan['live']).resolve();source=Path(plan['source']).resolve();job=Path(plan['job_dir']).resolve()
     backup=job/'backup';backup.mkdir(mode=0o700,exist_ok=True)
-    old_version=(live/'VERSION').read_text().strip()
+    old_version=(live/'VERSION').read_text(encoding='utf-8').strip()
     source_manifest=plan['files']
     for name,expected in source_manifest.items():
         path=(source/name).resolve();path.relative_to(source)
         target=(live/name).resolve();target.relative_to(live)
         if hashlib.sha256(path.read_bytes()).hexdigest()!=expected:raise ValueError('下载后的源码校验失败')
     managed_path=Path(plan['data'])/'updates/installed-files.json'
-    prior=json.loads(managed_path.read_text()) if managed_path.is_file() else []
+    prior=json.loads(managed_path.read_text(encoding='utf-8')) if managed_path.is_file() else []
     names=sorted(set(source_manifest)|set(prior))
     from pathlib import PurePosixPath
     for name in names:
@@ -196,11 +229,12 @@ def run_update(plan,service=control,health=check_running,build=build_environment
             changed.append(name);target=live/name
             if name in source_manifest:replace_file(source/name,target)
             elif target.is_file():target.unlink()
+        prev_env = (job/'previous-environment') if _same_mount(live, job) else (live/('.venv-previous-'+plan['job_id']))
         if environment is not None:
-            if had_environment:os.replace(live/'.venv',job/'previous-environment')
-            try:os.replace(environment,live/'.venv')
+            if had_environment:_move_dir(live/'.venv', prev_env)
+            try:_move_dir(environment, live/'.venv')
             except Exception:
-                if had_environment:os.replace(job/'previous-environment',live/'.venv')
+                if had_environment and prev_env.exists():_move_dir(prev_env, live/'.venv')
                 raise
             environment_swapped=True
         progress(plan,'restarting','新版后台正在启动，请稍候',backup_dir=str(backup))
@@ -222,8 +256,9 @@ def run_update(plan,service=control,health=check_running,build=build_environment
                 if old.is_file():replace_file(old,target)
                 elif target.is_file():target.unlink()
             if environment_swapped:
-                os.replace(live/'.venv',job/'failed-environment')
-                if had_environment:os.replace(job/'previous-environment',live/'.venv')
+                failed_env = (job/'failed-environment') if _same_mount(live, job) else (live/('.venv-failed-'+plan['job_id']))
+                _move_dir(live/'.venv', failed_env)
+                if had_environment and prev_env.exists():_move_dir(prev_env, live/'.venv')
             for name in METADATA_FILES:
                 if (backup/name).is_file():replace_file(backup/name,Path(plan['data'])/name)
             _set_resume_profile(plan['data'],plan.get('resume_profile_id'))
@@ -237,7 +272,7 @@ def run_update(plan,service=control,health=check_running,build=build_environment
             rollback_succeeded=restored,backup_dir=str(backup),current_version=old_version)
     finally:
         lock=Path(plan['data'])/'updates/update.lock'
-        if lock.is_file() and lock.read_text().strip()==plan['job_id']:lock.unlink()
+        if lock.is_file() and lock.read_text(encoding='utf-8').strip()==plan['job_id']:lock.unlink()
 
 
 if __name__=='__main__':
@@ -249,6 +284,6 @@ if __name__=='__main__':
         if plan:
             progress(plan,'error','可能是更新任务校验或恢复过程异常，请检查服务状态和私有备份')
             lock=Path(plan['data'])/'updates/update.lock'
-            if lock.is_file() and lock.read_text().strip()==plan['job_id']:lock.unlink()
+            if lock.is_file() and lock.read_text(encoding='utf-8').strip()==plan['job_id']:lock.unlink()
         # Keep credentials, command output and local paths out of public error messages.
         raise SystemExit('更新工作进程异常，请查看私有更新目录和服务日志')

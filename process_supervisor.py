@@ -4,13 +4,26 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import tempfile
 import hashlib
 from pathlib import Path
 from discovery import engine_processes,config_dir_for
+from platform_support.fs import open_log_nofollow, safe_ensure_dir
+from platform_support.win32 import wait_lockfile_released
 from process_tracking import ExistingProcess,stop_process,process_ports,process_csrf_token
+
+IS_WINDOWS = sys.platform == 'win32'
+
+
+def _same_path(left, right):
+    try:
+        a, b = str(Path(left).resolve()), str(Path(right).resolve())
+    except OSError:
+        a, b = str(left), str(right)
+    return a.lower() == b.lower() if IS_WINDOWS else a == b
 
 class ProcessSupervisor:
     def __init__(self,antigravity_bin='/opt/Antigravity/antigravity',display=':99',log_path=None,runtime_home=None):
@@ -36,8 +49,10 @@ class ProcessSupervisor:
         self.session_env=profile.get('native_env',{})
     def find_existing(self):
         for info in engine_processes():
-            if (Path(info['executable']).resolve()==Path(self.antigravity_bin).resolve()
-                    and info['env'].get('HOME')==str(self.runtime_home) and config_dir_for(info)==self.config_dir.resolve()):
+            proc_home = info['env'].get('HOME') or info['env'].get('USERPROFILE') or ''
+            if (_same_path(info['executable'], self.antigravity_bin)
+                    and _same_path(proc_home, self.runtime_home)
+                    and _same_path(config_dir_for(info), self.config_dir)):
                 if self.run_uid is None or info['uid']==self.run_uid:return info
         return None
     def adopt_existing(self):
@@ -48,8 +63,9 @@ class ProcessSupervisor:
             self.process=ExistingProcess(existing);self.active_port=self.detect_port_from_log()
             if not self.active_port:self.active_scheme=None
             from process_tracking import process_environment
+            arg_proxy=next((a.split('=',1)[1] for a in existing.get('args',[]) if a.startswith('--proxy-server=') and a.split('=',1)[1]),None)
             environment=process_environment(existing,('https_proxy','HTTPS_PROXY'))
-            self.current_proxy_url=environment.get('https_proxy') or environment.get('HTTPS_PROXY')
+            self.current_proxy_url=arg_proxy or environment.get('https_proxy') or environment.get('HTTPS_PROXY')
             self._start_monitor()
             return True
     def refresh_runtime(self,adopt=True):
@@ -66,8 +82,13 @@ class ProcessSupervisor:
         if not self._monitor_thread or not self._monitor_thread.is_alive():
             self._monitor_thread=threading.Thread(target=self._monitor_loop,daemon=True);self._monitor_thread.start()
     def installed(self):
-        return Path(self.antigravity_bin).is_file() and os.access(self.antigravity_bin,os.X_OK)
+        path = Path(self.antigravity_bin)
+        if IS_WINDOWS:
+            return path.is_file()
+        return path.is_file() and os.access(path,os.X_OK)
     def ensure_xvfb(self):
+        if IS_WINDOWS:
+            return
         if self._xvfb and self._xvfb.poll() is None: return
         try:
             environment=dict(os.environ,**self.session_env)
@@ -83,9 +104,12 @@ class ProcessSupervisor:
         return process_csrf_token(self.process.pid)
     def detect_port_from_log(self):
         if not self.process or self.process.poll() is not None or not self.log_path.exists(): return None
-        with self.log_path.open('rb') as f:
-            f.seek(max(0,self.log_path.stat().st_size-131072))
-            content=f.read().decode('utf-8',errors='ignore')
+        try:
+            with self.log_path.open('rb') as f:
+                f.seek(max(0,self.log_path.stat().st_size-131072))
+                content=f.read().decode('utf-8',errors='ignore')
+        except OSError:
+            return None
         owned=process_ports(self.process.pid)
         for line in reversed(content.splitlines()):
             lower=line.lower()
@@ -114,33 +138,48 @@ class ProcessSupervisor:
             env=os.environ.copy()
             if self.native:env.update(self.session_env)
             if self._temp:self._temp.cleanup()
-            # Chromium uses a Unix socket here; deeply nested HOME paths exceed 108 bytes.
-            label=hashlib.sha256(str(self.runtime_home).encode()).hexdigest()[:8]
-            self._temp=tempfile.TemporaryDirectory(prefix='agy-'+label+'-',dir='/tmp')
-            env.update(HOME=str(self.runtime_home),DISPLAY=self.display,
-                       XDG_CONFIG_HOME=str(self.config_dir.parent),XDG_DATA_HOME=str(self.runtime_home/'.local/share'),
-                       XDG_CACHE_HOME=str(self.runtime_home/'.cache'),TMPDIR=self._temp.name)
-            (self.runtime_home/'workspace').mkdir(exist_ok=True,mode=0o700)
+            workspace=self.runtime_home/'workspace'
             user_arguments={}
-            if self.run_uid is not None and self.run_uid!=os.geteuid():
-                import pwd
-                account=pwd.getpwuid(self.run_uid)
-                user_arguments=dict(user=self.run_uid,group=account.pw_gid,extra_groups=[])
-                env['USER']=env['LOGNAME']=account.pw_name
-                os.chown(self._temp.name,self.run_uid,account.pw_gid)
-                workspace=self.runtime_home/'workspace'
-                if workspace.stat().st_uid==os.geteuid():os.chown(workspace,self.run_uid,account.pw_gid)
+            popen_kwargs={}
+            if IS_WINDOWS:
+                self._temp=None
+                workspace.mkdir(exist_ok=True)
+                env['USERPROFILE']=str(self.runtime_home)
+                env['HOME']=str(self.runtime_home)
+                if self.config_dir.parent.name.lower()=='roaming':
+                    env['APPDATA']=str(self.config_dir.parent)
+                popen_kwargs['creationflags']=getattr(subprocess,'CREATE_NEW_PROCESS_GROUP',0)
+            else:
+                # Chromium uses a Unix socket here; deeply nested HOME paths exceed 108 bytes.
+                label=hashlib.sha256(str(self.runtime_home).encode()).hexdigest()[:8]
+                self._temp=tempfile.TemporaryDirectory(prefix='agy-'+label+'-',dir='/tmp')
+                env.update(HOME=str(self.runtime_home),DISPLAY=self.display,
+                           XDG_CONFIG_HOME=str(self.config_dir.parent),XDG_DATA_HOME=str(self.runtime_home/'.local/share'),
+                           XDG_CACHE_HOME=str(self.runtime_home/'.cache'),TMPDIR=self._temp.name)
+                target_uid=self.run_uid if (self.run_uid is not None and self.run_uid!=os.geteuid()) else None
+                safe_ensure_dir(workspace, mode=0o700, uid=target_uid)
+                if target_uid is not None:
+                    import pwd
+                    account=pwd.getpwuid(self.run_uid)
+                    user_arguments=dict(user=self.run_uid,group=account.pw_gid,extra_groups=[])
+                    env['USER']=env['LOGNAME']=account.pw_name
+                    os.chown(self._temp.name,self.run_uid,account.pw_gid)
+                popen_kwargs['start_new_session']=True
             for k in ['http_proxy','https_proxy','all_proxy','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY']: env.pop(k,None)
             env['no_proxy']=env['NO_PROXY']='localhost,127.0.0.1,::1'
-            cmd=[self.antigravity_bin,'--no-sandbox','--disable-gpu','--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-                 '--user-data-dir='+str(self.config_dir)]
+            if IS_WINDOWS:
+                cmd=[self.antigravity_bin,'--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+                     '--user-data-dir='+str(self.config_dir)]
+            else:
+                cmd=[self.antigravity_bin,'--no-sandbox','--disable-gpu','--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+                     '--user-data-dir='+str(self.config_dir)]
             if proxy_url:
                 for k in ['http_proxy','https_proxy','all_proxy','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY']: env[k]=proxy_url
                 cmd.append('--proxy-server='+proxy_url)
             log=self.runtime_home/'antigravity-suite-engine.log' if self.native else self.runtime_home/'engine.log'
-            fd=os.open(log,os.O_CREAT|os.O_APPEND|os.O_WRONLY,0o600)
+            fd=open_log_nofollow(log,0o600)
             with os.fdopen(fd,'ab') as out:
-                self.process=subprocess.Popen(cmd,env=env,cwd=self.runtime_home/'workspace',stdout=out,stderr=out,start_new_session=True,**user_arguments)
+                self.process=subprocess.Popen(cmd,env=env,cwd=workspace,stdout=out,stderr=out,**popen_kwargs,**user_arguments)
             self.current_proxy_url=proxy_url; self.active_port=None; self.active_scheme=None; self.last_error=''
             for _ in range(90):
                 if self.process.poll() is not None:
@@ -163,6 +202,8 @@ class ProcessSupervisor:
                 if existing:p=ExistingProcess(existing)
             self.process=None;self.active_port=None;self.active_scheme=None
             stop_process(p)
+            if IS_WINDOWS:
+                wait_lockfile_released(self.config_dir)
             if self._temp:self._temp.cleanup();self._temp=None
     def restart(self,proxy_url=None):
         self.is_restarting=True
@@ -172,7 +213,10 @@ class ProcessSupervisor:
     def _monitor_loop(self):
         while self._running:
             if not self._running:break
-            self.refresh_runtime()
+            try:
+                self.refresh_runtime()
+            except Exception:
+                logging.debug('后台监控循环发生临时异常，继续观测', exc_info=True)
             time.sleep(1)
     def close(self):
         self._running=False

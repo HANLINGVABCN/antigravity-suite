@@ -49,6 +49,34 @@ jobs:
       - name: Check public source tree
         run: python tools/check_public_tree.py
 
+  windows:
+    name: Python ${{ matrix.python }} on Windows
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            requirements-windows.txt
+      - name: Install Windows dependencies
+        run: python -m pip install -r requirements-dev.txt -r requirements-windows.txt
+      - name: Regression tests (Windows)
+        run: python -m pytest -q --ignore=tests/test_portal_browser.py
+      - name: Python and frontend syntax
+        run: |
+          python -m compileall -q .
+          python tools/check_frontend.py
+      - name: Check public source tree
+        run: python tools/check_public_tree.py
+
   browser:
     name: Chromium interface on Linux
     runs-on: ubuntu-latest

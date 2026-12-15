@@ -8,7 +8,13 @@ import time
 import argparse
 import logging
 
-LOG_PATH = os.path.expanduser("~/.config/Antigravity/logs/main.log")
+def _default_log_path():
+    if sys.platform == 'win32':
+        appdata = os.environ.get('APPDATA') or os.path.expanduser('~/AppData/Roaming')
+        return os.path.join(appdata, 'Antigravity', 'logs', 'main.log')
+    return os.path.expanduser("~/.config/Antigravity/logs/main.log")
+
+LOG_PATH = _default_log_path()
 DEFAULT_FORWARD_PORT = 18889
 
 logging.basicConfig(
@@ -22,34 +28,34 @@ logging.basicConfig(
 current_target_port = None
 
 def detect_antigravity_port():
-    """Detect the active dynamic port from Antigravity main.log and verify socket."""
+    """Detect the active dynamic port from Antigravity main.log (HTTP/HTTPS) and verify socket."""
     if not os.path.exists(LOG_PATH):
         return None
     try:
         with open(LOG_PATH, "r", encoding="utf-8", errors="ignore") as f:
             f.seek(max(0, os.path.getsize(LOG_PATH) - 131072))
             content = f.read()
-        matches = re.findall(r"https://127\.0\.0\.1:(\d+)/", content)
-        if not matches:
-            return None
-        # Check from newest to oldest
-        for p_str in reversed(matches):
-            p = int(p_str)
-            if not 1 <= p <= 65535:
+        for line in reversed(content.splitlines()):
+            lower = line.lower()
+            if "host bridge" in lower or "host_bridge_url" in lower:
                 continue
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(0.3)
-                if s.connect_ex(("127.0.0.1", p)) == 0:
-                    return p
+            for p_str in reversed(re.findall(r"https?://127\.0\.0\.1:(\d+)/", line)):
+                p = int(p_str)
+                if not 1 <= p <= 65535:
+                    continue
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.3)
+                    if s.connect_ex(("127.0.0.1", p)) == 0:
+                        return p
     except Exception as e:
         logging.debug(f"Error checking port: {e}")
     return None
 
 async def monitor_target_port():
-    """Background task to continuously detect port changes."""
+    """Background task to continuously detect port changes without blocking the event loop."""
     global current_target_port
     while True:
-        detected = detect_antigravity_port()
+        detected = await asyncio.to_thread(detect_antigravity_port)
         if detected != current_target_port:
             if detected:
                 logging.info(f"Target port changed: {current_target_port} -> {detected}")
@@ -81,8 +87,8 @@ async def pipe(reader, writer):
 async def handle_client(client_reader, client_writer):
     global current_target_port
     if not current_target_port:
-        # Try a direct detect right now
-        current_target_port = detect_antigravity_port()
+        # Try a direct detect right now without blocking the loop
+        current_target_port = await asyncio.to_thread(detect_antigravity_port)
 
     if not current_target_port:
         logging.warning("Rejected incoming connection: target Antigravity port not ready")
@@ -127,7 +133,7 @@ async def main():
 
     # Wait for first port detection
     for _ in range(5):
-        detected = detect_antigravity_port()
+        detected = await asyncio.to_thread(detect_antigravity_port)
         if detected:
             global current_target_port
             current_target_port = detected

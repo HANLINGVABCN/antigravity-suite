@@ -1,0 +1,189 @@
+"""Safe filesystem primitives: symlink-resistant POSIX ownership and Windows lock-retry."""
+import errno
+import os
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+IS_WINDOWS = sys.platform == 'win32'
+
+
+def atomic_replace(src, dst, retries=8):
+    """Replace dst with src; retry transiently on Windows file-lock contention."""
+    src_str, dst_str = str(src), str(dst)
+    if not IS_WINDOWS:
+        os.replace(src_str, dst_str)
+        return
+    delay = 0.05
+    for attempt in range(retries):
+        try:
+            os.replace(src_str, dst_str)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.6, 0.5)
+
+
+def unlink_with_retry(path, retries=8):
+    """Remove a file safely, retrying transient Windows sharing violations."""
+    target = Path(path)
+    if not IS_WINDOWS:
+        target.unlink(missing_ok=True)
+        return
+    delay = 0.05
+    for attempt in range(retries):
+        try:
+            target.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.6, 0.5)
+
+
+def _gid_for(uid):
+    import pwd
+    return pwd.getpwuid(uid).pw_gid
+
+
+def safe_chown_nofollow(path, uid, gid=None):
+    """Change ownership without following symlinks (prevents root symlink escalation)."""
+    if not hasattr(os, 'chown') or uid is None:
+        return
+    target = Path(path)
+    if target.is_symlink():
+        raise ValueError('目标路径不能是符号链接：' + str(target))
+    if gid is None:
+        gid = _gid_for(uid)
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    if hasattr(os, 'O_CLOEXEC'):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(str(target), flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError('目标路径不能是符号链接：' + str(target)) from error
+        raise
+    try:
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+
+
+def safe_ensure_dir(path, mode=0o700, uid=None):
+    """Ensure a real (non-symlink) directory exists and optionally set ownership safely."""
+    target = Path(path)
+    if target.is_symlink():
+        raise ValueError('目录不能是符号链接：' + str(target))
+    if target.exists() and not target.is_dir():
+        raise ValueError('目标路径不是目录：' + str(target))
+    created = not target.exists()
+    target.mkdir(parents=True, exist_ok=True, mode=mode)
+    if target.is_symlink():
+        raise ValueError('目录不能是符号链接：' + str(target))
+    if uid is not None and hasattr(os, 'geteuid') and hasattr(os, 'fchown'):
+        gid = _gid_for(uid)
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_DIRECTORY', 0)
+        try:
+            fd = os.open(str(target), flags)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise ValueError('目录不能是符号链接：' + str(target)) from error
+            raise
+        try:
+            info = os.fstat(fd)
+            if created or info.st_uid == os.geteuid():
+                os.fchown(fd, uid, gid)
+        finally:
+            os.close(fd)
+    return created
+
+
+def safe_own_tree(path, uid):
+    """Recursively chown a path tree without following symlinks."""
+    if not hasattr(os, 'chown') or uid is None:
+        return
+    root = Path(path)
+    if root.is_symlink():
+        raise ValueError('目标路径不能是符号链接：' + str(root))
+    gid = _gid_for(uid)
+    items = [root] + list(root.rglob('*')) if root.is_dir() else [root]
+    for item in items:
+        if item.is_symlink():
+            continue
+        try:
+            safe_chown_nofollow(item, uid, gid)
+        except FileNotFoundError:
+            continue
+
+
+def open_log_nofollow(path, mode=0o600):
+    """Open an append log file without following symlinks."""
+    target = Path(path)
+    if target.is_symlink():
+        raise ValueError('日志路径不能是符号链接：' + str(target))
+    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        return os.open(str(target), flags, mode)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError('日志路径不能是符号链接：' + str(target)) from error
+        raise
+
+
+def atomic_write_bytes(path, value, mode=0o600, uid=None):
+    """Write bytes atomically, setting permissions/ownership on the temp fd before replace."""
+    target = Path(path)
+    if target.is_symlink() or any(parent.is_symlink() for parent in target.parents):
+        raise ValueError('目标文件路径不能经过符号链接')
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix='.' + target.name + '.')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if hasattr(os, 'fchmod'):
+                os.fchmod(stream.fileno(), mode)
+            if uid is not None and hasattr(os, 'fchown') and hasattr(os, 'geteuid') and uid != os.geteuid():
+                os.fchown(stream.fileno(), uid, _gid_for(uid))
+        if not hasattr(os, 'fchmod'):
+            os.chmod(tmp, mode)
+        atomic_replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            unlink_with_retry(tmp)
+
+
+def sqlite_ro_uri(path):
+    """Build a cross-platform RFC 8089 file:// URI for read-only SQLite connections."""
+    return Path(path).resolve().as_uri() + '?mode=ro'
+
+
+def is_trusted_root_binary(path, managed_dir=None):
+    """When running as root on POSIX, ensure a discovered binary is not user-writable."""
+    if not hasattr(os, 'geteuid') or os.geteuid() != 0:
+        return True
+    try:
+        resolved = Path(path).resolve()
+        if not resolved.is_file():
+            return False
+        if managed_dir is not None:
+            managed = Path(managed_dir).resolve()
+            if resolved.is_relative_to(managed):
+                return True
+        for current in [resolved] + list(resolved.parents):
+            info = current.stat()
+            if info.st_uid != 0:
+                return False
+            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                # Allow sticky system dirs like /tmp only if not the file itself? Reject writable dirs entirely for root binaries.
+                return False
+        return True
+    except OSError:
+        return False

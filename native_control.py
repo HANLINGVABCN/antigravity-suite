@@ -7,7 +7,8 @@ import secrets
 from pathlib import Path
 
 from config import atomic_json
-from native_runtime import own_tree
+from platform_support.fs import safe_ensure_dir
+from platform_support.paths import native_control_dir
 
 
 class NativeControl:
@@ -20,25 +21,22 @@ class NativeControl:
         home=Path(spec['native_home']).resolve()
         identifier=spec.get('id') or hashlib.sha256((str(home)+'\0'+spec['native_config_dir']).encode()).hexdigest()[:32]
         spec=dict(spec,id=identifier)
-        folder=home/'.cache/antigravity-suite'
-        if not folder.resolve().is_relative_to(home):raise ValueError('原生面板目录不能指向运行目录以外')
-        cache=home/'.cache';created=not cache.exists()
-        folder.mkdir(parents=True,exist_ok=True,mode=0o700)
+        folder=native_control_dir(home)
+        if folder.is_symlink() or folder.parent.is_symlink() or not folder.resolve().is_relative_to(home):
+            raise ValueError('原生面板目录不能指向运行目录以外')
+        uid=spec['native_uid']
+        safe_ensure_dir(folder.parent, mode=0o700, uid=uid)
+        safe_ensure_dir(folder, mode=0o700, uid=uid)
         host=self.state.cfg.get('listen_host','127.0.0.1')
         host='127.0.0.1' if host in ('0.0.0.0','127.0.0.1') else '::1' if host in ('::','::1') else host
         if host not in ('127.0.0.1','::1','localhost'):raise ValueError('原生面板需要管理服务提供本机监听地址')
         url='http://%s:%s'%('['+host+']' if ':' in host else host,self.state.cfg['listen_port'])
         file=folder/'native-control.json'
+        if file.is_symlink():raise ValueError('原生面板控制文件不能是符号链接')
         value=dict(runtime_id=identifier,token=self.token(identifier),url=url)
-        try:unchanged=json.loads(file.read_text(encoding='utf-8'))==value and not file.is_symlink()
+        try:unchanged=(not file.is_symlink()) and json.loads(file.read_text(encoding='utf-8'))==value
         except (OSError,ValueError):unchanged=False
-        if not unchanged:atomic_json(file,value)
-        uid=spec['native_uid']
-        if hasattr(os,'chown'):
-            import pwd
-            gid=pwd.getpwuid(uid).pw_gid
-            if created:os.chown(cache,uid,gid)
-            os.chown(folder,uid,gid);os.chown(file,uid,gid)
+        if not unchanged:atomic_json(file,value,uid=uid)
         self.contexts[identifier]=spec
         return spec
 

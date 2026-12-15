@@ -69,7 +69,7 @@ class OutboundProxy:
                 line=await asyncio.wait_for(reader.readline(),15); total+=len(line)
                 if line in (b'\r\n',b''): break
                 if total>65536: raise ValueError('代理请求头过大')
-                if line.lower().startswith((b'proxy-authorization:',b'proxy-connection:')): continue
+                if line.lower().startswith((b'proxy-authorization:',b'proxy-connection:',b'connection:',b'keep-alive:')): continue
                 headers.append(line)
             parsed=urlsplit('http://'+target if method=='CONNECT' else target)
             host=parsed.hostname; port=parsed.port or (443 if method=='CONNECT' else 80)
@@ -80,7 +80,7 @@ class OutboundProxy:
             else:
                 path=parsed.path or '/'
                 if parsed.query:path+='?'+parsed.query
-                remote.write(('%s %s %s\r\n'%(method,path,version)).encode('latin1')+b''.join(headers)+b'\r\n')
+                remote.write(('%s %s %s\r\n'%(method,path,version)).encode('latin1')+b''.join(headers)+b'Connection: close\r\n\r\n')
                 await remote.drain()
             async def pipe(src,dst):
                 while True:
