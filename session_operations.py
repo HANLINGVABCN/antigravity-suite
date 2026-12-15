@@ -111,6 +111,8 @@ class SessionOperations:
             s.exit_state.update(phase='saving',message='正在停止运行并保存当前登录存档')
             previous_token=None
             try:
+                if spec and spec.get('runtime_kind')!='internal-login' and not getattr(s.supervisor,'native',False) and hasattr(s.supervisor,'configure_native'):
+                    s.supervisor.configure_native(spec)
                 await asyncio.to_thread(s.supervisor.stop_antigravity)
                 await s.sync_native_login(force=True)
                 old_id=s.active;old_loaded=s.loaded;old_profile=s.profiles.get_profile(old_id)
@@ -121,12 +123,12 @@ class SessionOperations:
                     spec=None
                 if spec is None:spec=self.runtime(create=True)
                 s.profiles.native_runtime.validate(spec)
+                from account_storage import read_working_bytes,write_working_bytes
                 token=Path(spec['native_home'])/'.gemini/jetski-standalone-oauth-token'
                 if not token.resolve().is_relative_to(Path(spec['native_home']).resolve()):raise ValueError('当前登录路径指向运行目录以外')
-                if token.exists():
-                    if token.is_symlink():raise ValueError('当前登录文件不能是符号链接')
-                    previous_token=token.read_bytes()
-                    unlink_with_retry(token)
+                if token.exists() and token.is_symlink():raise ValueError('当前登录文件不能是符号链接')
+                previous_token=read_working_bytes(spec['native_home'])
+                write_working_bytes(spec['native_home'],None,uid=spec['native_uid'],config_dir=spec['native_config_dir'])
                 s.active=None;s.loaded=None;s.profiles.native_runtime.detach();s.profiles.native_runtime.clear_ignored_login()
                 s.sessions.exited(spec);s.cfg['native_logged_out']=True;s.cfg['login_environment']=True
                 if not was_running and old_profile:s.native_runtime_proxy_id=old_profile.get('proxy_id') or None
@@ -142,8 +144,9 @@ class SessionOperations:
             except Exception:
                 await asyncio.to_thread(s.supervisor.stop_antigravity)
                 if previous_token is not None:
-                    from account_storage import write_bytes
-                    write_bytes(token,previous_token,spec['native_uid'])
+                    from account_storage import parse_token_bytes,write_working_bytes
+                    prev_meta=parse_token_bytes(previous_token)
+                    write_working_bytes(spec['native_home'],previous_token,uid=spec['native_uid'],config_dir=spec['native_config_dir'],email=(prev_meta or {}).get('email'))
                 s.login_environment_open=was_open
                 s.sessions.state=old_sessions;s.sessions.save()
                 s.profiles.native_runtime.binding=old_binding
@@ -175,7 +178,7 @@ class SessionOperations:
     def begin(self,spec=None,source='web'):
         s=self.state;spec=spec or self.runtime()
         if not spec:raise ValueError('请先打开反重力的未登录界面')
-        token=s.profiles.installed_token(Path(spec['native_home'])/'.gemini/jetski-standalone-oauth-token')
+        token=s.profiles.installed_token_for_home(spec['native_home'])
         s.sessions.state['working']=spec;s.profiles.native_runtime.clear_ignored_login()
         return s.sessions.begin(source,token)
 

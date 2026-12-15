@@ -248,8 +248,16 @@ class SuiteState:
         matches=bool(active and self.profiles.account_matches(active['id'],token))
         pending=self.sessions.state.get('pending')
         if pending and not pending.get('confirmed') and time.time()-pending['started_at']<=1800:return
-        event=self.sessions.new_login(token,self.active,matches)
-        profile=next((p for p in self.profiles.profiles if p.get('login_event_id')==event),None) if event else active
+        explicit=bool(pending and pending.get('confirmed') and pending.get('valid_auth'))
+        reassociated_saved=None
+        if not matches and not explicit and not self.sessions.state.get('waiting'):
+            reassociated_saved=self.profiles.find_saved_account_by_fingerprint(token,preferred_id=self.active)
+        if reassociated_saved is not None:
+            event=None
+            profile=reassociated_saved
+        else:
+            event=self.sessions.new_login(token,self.active,matches)
+            profile=next((p for p in self.profiles.profiles if p.get('login_event_id')==event),None) if event else active
         created=False
         if not profile:
             number=1+sum(p.get('email')==token['email'] for p in self.profiles.list_profiles())
@@ -265,7 +273,8 @@ class SuiteState:
                 if created:self.profiles.delete_profile(profile['id'])
                 raise
         if created:profile.pop('pending_native_import',None);self.profiles._save()
-        if not created and self.sessions.state.get('full')!=token.get('full_fingerprint'):
+        should_renew_reassociated=bool(reassociated_saved is not None and self.sessions.state.get('full')!=token.get('full_fingerprint'))
+        if not created and reassociated_saved is None and self.sessions.state.get('full')!=token.get('full_fingerprint'):
             await asyncio.to_thread(self.profiles.renew_session_token,profile['id'],native,token)
         if event:self.sessions.captured(event,profile['id'],token)
         elif self.sessions.state.get('profile_id')!=profile['id'] or self.sessions.state.get('full')!=token.get('full_fingerprint'):
@@ -282,6 +291,8 @@ class SuiteState:
         running=bool(self.supervisor.process and self.supervisor.process.poll() is None)
         self.profiles.native_runtime.associate(profile['id'],native)
         self.bind_engine_home(profile['id'])
+        if should_renew_reassociated:
+            await asyncio.to_thread(self.profiles.renew_session_token,profile['id'],native,token)
         self.active=profile['id'];self.loaded=profile['id'];self.cfg['native_logged_out']=False
         self.login_environment_open=False;self.cfg['login_environment']=False
         if not running and hasattr(self.supervisor,'adopt_existing'):
@@ -441,7 +452,7 @@ class SuiteState:
                 switched=True
                 self.loaded=target
                 current_native=self.profiles.native_runtime.spec_for(target)
-                token=self.profiles.installed_token(self.profiles.home/'.gemini/jetski-standalone-oauth-token')
+                token=self.profiles.installed_token_for_home(self.profiles.home)
                 self.sessions.restored(target,token)
                 self.sessions.state['working']=current_native;self.sessions.save()
                 await self.session_ops.ensure_desktop_guard()
@@ -466,7 +477,7 @@ class SuiteState:
                             await asyncio.to_thread(self.supervisor.start_antigravity,self.engine_proxy_url)
                             self.native_runtime_proxy_id=old_profile.get('proxy_id') or None
                             self.native_requires_restart=False
-                            token=self.profiles.installed_token(self.profiles.home/'.gemini/jetski-standalone-oauth-token')
+                            token=self.profiles.installed_token_for_home(self.profiles.home)
                             self.sessions.restored(old,token)
                     except Exception: self.last_error+='；原档案恢复启动失败，请查看日志'
                 self.active=old; self.loaded=old_loaded; self.persist()
@@ -732,9 +743,14 @@ async def api(request):
             # Persistent HOME is authoritative once initialized. Apply the edit there too.
             home=s.profiles.home_for(p_id)
             if runtime_file is not None:
-                from account_storage import write_bytes
+                from account_storage import write_working_bytes
                 spec=s.session_ops.runtime()
-                write_bytes(runtime_file,content.encode(),spec.get('native_uid') if spec else None)
+                write_working_bytes(
+                    home,
+                    content.encode(),
+                    uid=spec.get('native_uid') if spec else None,
+                    config_dir=spec.get('native_config_dir') if spec else None,
+                )
         return ok()
     if path=='profiles/import/preview' and method=='POST':
         source=request.query.get('source','suite')

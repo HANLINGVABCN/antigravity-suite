@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.2 — 2026-12-15
+
+- **彻底修复 Windows 本地版切换账号无效（重启后始终仍是旧账号）的核心根因**：
+  - 新增纯 `ctypes` Windows 凭据管理器模块（[platform_support/win_cred.py](platform_support/win_cred.py)），通过 `advapi32.dll` 的 `CredReadW` / `CredWriteW` / `CredDeleteW` 读写 Windows 版反重力（`language_server.exe`）实际使用的主凭据项 `gemini:antigravity`（`CRED_TYPE_GENERIC` / `CRED_PERSIST_LOCAL_MACHINE`，写入后强制回读校验），不再仅修改 `~/.gemini/jetski-standalone-oauth-token` 回退文件。
+  - 切换或退出账号时，同步清理 `%APPDATA%\Antigravity\credential-user-scope` 作用域缓存，并同步更新（或退出时清除）`%APPDATA%\Antigravity\app_storage.json` 中的 `agy.onboarding.lastLoginUsername` / `jetski.onboarding.lastLoginUsername`。
+  - 停止反重力进程时在 Windows 本地模式下自动清理同一安装目录残留的 `Antigravity.exe` 与 `language_server*.exe` 凭据写入进程（`win_stop_credential_writers`），杜绝旧进程在切换窗口期把旧凭据回写到凭据管理器。
+  - 修复从 `v0.12.1` 及更早版本升级后可能出现的「面板显示新账号、系统凭据仍是旧账号」失步状态：`sync_native_login` 会按 `refresh_token` 指纹自动精准对齐到已有账号卡片（不产生重复卡片），且 `native_runtime.activate()` 在绑定卡片不变时也会主动校验并修正失步的 Windows 凭据。
+
 ## 0.12.1 — 2026-12-15
 
 - **兼容 Agy Powertools 插件与原有快捷方式启动参数**：

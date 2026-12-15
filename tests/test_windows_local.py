@@ -688,6 +688,189 @@ def test_compatible_launch_args_preserves_powertools_and_shortcut_debug_port(tmp
     assert args == ['--remote-debugging-port=9222', '--disable-gpu-vsync']
 
 
+def test_wincred_blob_decode_and_encode_limits():
+    import base64
+    import json
+    from platform_support.win_cred import decode_wincred_blob, encode_wincred_blob
+
+    payload = {'token': {'refresh_token': 'ref-1', 'access_token': 'acc-1'}, 'id_token_email': 'a@example.invalid'}
+    pretty = json.dumps(payload, indent=2).encode('utf-8')
+    compact = encode_wincred_blob(pretty)
+    assert compact == json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    assert decode_wincred_blob(compact) == compact
+
+    # go-keyring-base64 wrapper & UTF-16LE decoding.
+    wrapped = ('go-keyring-base64:' + base64.b64encode(compact).decode('ascii')).encode('utf-8')
+    assert decode_wincred_blob(wrapped) == compact
+    utf16 = compact.decode('utf-8').encode('utf-16-le')
+    assert decode_wincred_blob(utf16) == compact
+
+    # Oversized JWT id_token is trimmed automatically while keeping id_token_email.
+    jwt_body = base64.urlsafe_b64encode(json.dumps({'email': 'jwt@example.invalid'}).encode()).decode().rstrip('=')
+    big_jwt = 'eyJhbGciOiJSUzI1NiJ9.' + jwt_body + '.' + ('x' * 2600)
+    big_payload = json.dumps({'token': {'refresh_token': 'ref-big'}, 'id_token': big_jwt}).encode('utf-8')
+    trimmed = json.loads(encode_wincred_blob(big_payload).decode('utf-8'))
+    assert 'id_token' not in trimmed
+    assert trimmed['id_token_email'] == 'jwt@example.invalid'
+    assert trimmed['token']['refresh_token'] == 'ref-big'
+
+    # Still over 2560 bytes after compaction & trimming -> ValueError.
+    too_large = json.dumps({'token': {'refresh_token': 'r' * 3000}}).encode('utf-8')
+    with pytest.raises(ValueError):
+        encode_wincred_blob(too_large)
+
+
+def test_sync_windows_profile_files_clears_scope_and_syncs_onboarding_email(tmp_path):
+    import json
+    from platform_support.win_cred import sync_windows_profile_files
+
+    cfg_dir = tmp_path / 'Antigravity'
+    cfg_dir.mkdir()
+    scope = cfg_dir / 'credential-user-scope'
+    scope.write_text('uf41f8de1b7a343ed', encoding='utf-8')
+    storage = cfg_dir / 'app_storage.json'
+    storage.write_text(json.dumps({
+        'agy.onboarding.lastLoginUsername': 'old@example.invalid',
+        'jetski.onboarding.lastLoginUsername': 'old@example.invalid',
+        'sidebarWidth': '240',
+    }), encoding='utf-8')
+
+    sync_windows_profile_files(cfg_dir, email='new@example.invalid', clear_scope=True)
+    assert not scope.exists()
+    data = json.loads(storage.read_text(encoding='utf-8'))
+    assert data['agy.onboarding.lastLoginUsername'] == 'new@example.invalid'
+    assert data['jetski.onboarding.lastLoginUsername'] == 'new@example.invalid'
+    assert data['sidebarWidth'] == '240'
+
+    # Clearing / logging out removes both onboarding username keys (and '未登录' is treated as empty).
+    scope.write_text('stale-scope', encoding='utf-8')
+    sync_windows_profile_files(cfg_dir, email='未登录', clear_scope=True)
+    assert not scope.exists()
+    data2 = json.loads(storage.read_text(encoding='utf-8'))
+    assert 'agy.onboarding.lastLoginUsername' not in data2
+    assert 'jetski.onboarding.lastLoginUsername' not in data2
+    assert data2['sidebarWidth'] == '240'
+
+
+def test_windows_credential_manager_switching_repair_and_logout(tmp_path, monkeypatch):
+    import json
+    import os
+    import account_storage
+    from config import atomic_json
+    from platform_support import win_cred
+    from test_suite import FakeProcess
+
+    async def scenario():
+        data_dir = tmp_path / 'data'
+        home = tmp_path / 'win-home'
+        cfg_dir = home / 'AppData' / 'Roaming' / 'Antigravity'
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / 'credential-user-scope').write_text('u-old-account', encoding='utf-8')
+        (cfg_dir / 'app_storage.json').write_text(json.dumps({
+            'agy.onboarding.lastLoginUsername': 'a@example.invalid',
+            'jetski.onboarding.lastLoginUsername': 'a@example.invalid',
+        }), encoding='utf-8')
+
+        token_a = {'token': {'refresh_token': 'win-ref-A', 'access_token': 'acc-A'}, 'auth_method': 'consumer', 'id_token_email': 'a@example.invalid', 'writer_id': 'antigravity'}
+        token_b = {'token': {'refresh_token': 'win-ref-B', 'access_token': 'acc-B'}, 'auth_method': 'consumer', 'id_token_email': 'b@example.invalid', 'writer_id': 'antigravity'}
+
+        # Simulated Windows Credential Manager store (completely isolated from host WinCred!).
+        fake_wincred = {'value': win_cred.encode_wincred_blob(json.dumps(token_a).encode('utf-8'))}
+
+        def fake_is_native(path):
+            return path is not None and Path(path).resolve() == home.resolve()
+
+        def fake_read(target=win_cred.ACTIVE_TARGET):
+            return fake_wincred['value']
+
+        def fake_write(raw_bytes, target=win_cred.ACTIVE_TARGET, username=win_cred.ACTIVE_USERNAME):
+            fake_wincred['value'] = None if raw_bytes is None else win_cred.encode_wincred_blob(raw_bytes)
+            return True
+
+        monkeypatch.setattr(win_cred, 'is_windows_native_home', fake_is_native)
+        monkeypatch.setattr(account_storage, 'is_windows_native_home', fake_is_native)
+        monkeypatch.setattr(account_storage, 'read_win_credential', fake_read)
+        monkeypatch.setattr(account_storage, 'write_win_credential', fake_write)
+
+        cfg = config(data_dir)
+        cfg['discover_existing'] = True
+        cfg['local_mode'] = True
+        sup = FakeSupervisor(port=45000)
+        sup.process = FakeProcess()
+        app = create_app(cfg, supervisor=sup)
+        st = app['state']
+        st.request_detection = lambda identifier: None
+        mgr = st.profiles
+
+        spec = dict(
+            home=str(home),
+            config_dir=str(cfg_dir),
+            uid=os.getuid() if hasattr(os, 'getuid') else 0,
+            binary=str(tmp_path / 'Antigravity.exe'),
+            display='',
+            session_env={},
+            available=True,
+        )
+        mgr.native_runtime.refresh_installations([spec])
+        native = mgr.native_runtime.installations[0]
+
+        prof_a = mgr.create_profile('AccountA', '', 'a@example.invalid')
+        prof_b = mgr.create_profile('AccountB', '', 'b@example.invalid')
+        atomic_json(mgr.profile_dir(prof_a['id']) / 'store/jetski-standalone-oauth-token', token_a)
+        atomic_json(mgr.profile_dir(prof_b['id']) / 'store/jetski-standalone-oauth-token', token_b)
+
+        # Simulate pre-v0.12.2 desync: panel/binding says B, file has B, but WinCred still holds A!
+        atomic_json(home / '.gemini/jetski-standalone-oauth-token', token_b)
+        mgr.native_runtime.associate(prof_b['id'], native)
+        mgr.bind_home(prof_b['id'])
+        st.active = st.loaded = prof_b['id']
+
+        # 1) sync_native_login aligns active back to A via exact fingerprint without creating a 3rd card!
+        await st.sync_native_login(force=True)
+        assert st.active == prof_a['id']
+        assert len(mgr.list_profiles()) == 2
+        assert json.loads((mgr.profile_dir(prof_b['id']) / 'store/jetski-standalone-oauth-token').read_text())['token']['refresh_token'] == 'win-ref-B'
+
+        # 2) Switching to B updates WinCred, mirrors working file, deletes credential-user-scope & updates app_storage.json!
+        await st.activate(prof_b['id'])
+        assert st.active == prof_b['id']
+        assert json.loads(fake_wincred['value'].decode('utf-8'))['token']['refresh_token'] == 'win-ref-B'
+        assert json.loads((home / '.gemini/jetski-standalone-oauth-token').read_text())['token']['refresh_token'] == 'win-ref-B'
+        assert not (cfg_dir / 'credential-user-scope').exists()
+        storage_after = json.loads((cfg_dir / 'app_storage.json').read_text(encoding='utf-8'))
+        assert storage_after['agy.onboarding.lastLoginUsername'] == 'b@example.invalid'
+        assert storage_after['jetski.onboarding.lastLoginUsername'] == 'b@example.invalid'
+
+        # 3) Even when binding already points to B, native_runtime.activate(B) repairs stale WinCred mismatch!
+        fake_wincred['value'] = win_cred.encode_wincred_blob(json.dumps(token_a).encode('utf-8'))
+        (cfg_dir / 'credential-user-scope').write_text('stale-again', encoding='utf-8')
+        assert mgr.native_runtime.activate(prof_b['id']) is True
+        assert json.loads(fake_wincred['value'].decode('utf-8'))['token']['refresh_token'] == 'win-ref-B'
+        assert not (cfg_dir / 'credential-user-scope').exists()
+
+        # 4) Session exit clears WinCred, fallback file, credential-user-scope, and onboarding username!
+        (cfg_dir / 'credential-user-scope').write_text('scope-b', encoding='utf-8')
+
+        async def mock_probe(*args, **kwargs):
+            return dict(token_present=False)
+
+        monkeypatch.setattr('auth_probe.auth_status', mock_probe)
+        await st.session_ops.exit()
+        assert fake_wincred['value'] is None
+        assert not (home / '.gemini/jetski-standalone-oauth-token').exists()
+        assert not (cfg_dir / 'credential-user-scope').exists()
+        storage_logout = json.loads((cfg_dir / 'app_storage.json').read_text(encoding='utf-8'))
+        assert 'agy.onboarding.lastLoginUsername' not in storage_logout
+        assert 'jetski.onboarding.lastLoginUsername' not in storage_logout
+        # Archives remain intact.
+        assert json.loads((mgr.profile_dir(prof_b['id']) / 'store/jetski-standalone-oauth-token').read_text())['token']['refresh_token'] == 'win-ref-B'
+        if st.outbound_bridge:
+            await st.outbound_bridge.close()
+
+    asyncio.run(scenario())
+
+
+
 
 
 

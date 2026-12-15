@@ -103,20 +103,24 @@ class NativeRuntime:
         return profile_id
 
     def observe_login(self, force=False, native=None):
+        from account_storage import parse_token_bytes, read_working_bytes
         native=native or (self.binding['native'] if self.binding else self.selected)
         if not native:return None
         try:self.manager.cli_credentials.ensure(native)
         except (OSError,ValueError):
             # Keep desktop discovery usable when the optional CLI has conflicting credentials.
             pass
-        file=Path(native['native_home'])/'.gemini/jetski-standalone-oauth-token'
-        token=self.manager.installed_token(file)
-        if token is None and file.is_file():
+        try:
+            raw=read_working_bytes(native['native_home'])
+        except (OSError,ValueError):
+            return None
+        token=parse_token_bytes(raw)
+        if token is None and raw is not None:
             try:
-                value=json.loads(file.read_text(encoding='utf-8'))
+                value=json.loads(raw.decode('utf-8'))
                 if not isinstance(value,dict) or not isinstance(value.get('token',{}),dict):return None
                 if value.get('token',{}).get('refresh_token'):return None
-            except (OSError,ValueError):return None
+            except (UnicodeDecodeError,ValueError):return None
         key=(native['id'],token.get('full_fingerprint') if token else None)
         ignored=self._ignored_login
         if ignored:
@@ -143,31 +147,67 @@ class NativeRuntime:
         self._ignored_login=None;self.ignore_file.unlink(missing_ok=True)
 
     def ignore_current_login(self):
+        from account_storage import parse_working_token
         native=self.binding['native'] if self.binding else self.selected
         if not native:return
-        token=self.manager.installed_token(Path(native['native_home'])/'.gemini/jetski-standalone-oauth-token')
+        token=parse_working_token(native['native_home'])
         if token:
             self._ignored_login=dict(native_id=native['id'],**token)
             atomic_json(self.ignore_file,self._ignored_login)
 
     def activate(self, profile_id):
-        from account_storage import archive_bytes,working_file,read_bytes,write_bytes
+        from account_storage import (
+            archive_bytes,
+            parse_token_bytes,
+            read_working_bytes,
+            write_working_bytes,
+        )
+        from platform_support.win_cred import is_windows_native_home
         profile=self.manager.get_profile(profile_id)
         spec=profile if profile and profile.get('kind')=='existing' else self.selected or (self.binding or {}).get('native')
         if not spec:return False
         self.validate(spec)
         if not spec.get('available'):raise ValueError('原运行环境不可用，请检查本体和目录权限')
-        if self.binding and self.binding['profile_id']==profile_id and self.binding['native']['id']==spec['id']:
-            self.manager.cli_credentials.ensure(spec,prefer_native=True);return True
+        already_bound=bool(self.binding and self.binding['profile_id']==profile_id and self.binding['native']['id']==spec['id'])
+        target_bytes=None if profile.get('kind')=='existing' else archive_bytes(self.manager,profile_id)
+        target_meta=parse_token_bytes(target_bytes)
+        if already_bound:
+            needs_sync=False
+            if profile.get('kind')!='existing' and is_windows_native_home(spec['native_home']):
+                current_meta=parse_token_bytes(read_working_bytes(spec['native_home']))
+                if target_meta is not None:
+                    needs_sync=(not current_meta) or (current_meta['full_fingerprint']!=target_meta['full_fingerprint'])
+                elif target_bytes is None:
+                    needs_sync=current_meta is not None
+            if not needs_sync:
+                self.manager.cli_credentials.ensure(spec,prefer_native=True);return True
         self.manager.cli_credentials.stop(spec)
         self.manager.cli_credentials.ensure(spec,prefer_native=True)
-        target=working_file(spec['native_home']);previous=read_bytes(target)
+        previous=read_working_bytes(spec['native_home'])
+        prev_meta=parse_token_bytes(previous)
+        target_email=(target_meta or {}).get('email') or (
+            profile.get('email') if profile.get('email') not in ('','未登录',None) else None
+        )
         old_binding=self.binding
         try:
-            if profile.get('kind')!='existing':write_bytes(target,archive_bytes(self.manager,profile_id),spec['native_uid'])
+            if profile.get('kind')!='existing':
+                write_working_bytes(
+                    spec['native_home'],
+                    target_bytes,
+                    uid=spec['native_uid'],
+                    config_dir=spec['native_config_dir'],
+                    email=target_email,
+                )
             self.associate(profile_id,spec)
         except Exception:
-            write_bytes(target,previous,spec['native_uid']);self.binding=old_binding
+            write_working_bytes(
+                spec['native_home'],
+                previous,
+                uid=spec['native_uid'],
+                config_dir=spec['native_config_dir'],
+                email=(prev_meta or {}).get('email'),
+            )
+            self.binding=old_binding
             if old_binding:atomic_json(self.file,old_binding)
             else:self.file.unlink(missing_ok=True)
             raise
