@@ -106,14 +106,20 @@ def _iter_lnk_files(search_dirs):
     return found
 
 
+def _basename_lower(raw_path):
+    text = (raw_path or '').strip().replace('\\', '/').rstrip('/')
+    return text.rsplit('/', 1)[-1].lower() if text else ''
+
+
 def _is_antigravity_shortcut(meta, antigravity_bin=None):
     target = (meta.get('target_path') or '').strip()
     args = (meta.get('arguments') or '').strip()
-    if MANAGED_MARKER in args and ('windows_app.py' in args.lower() or Path(target).name.lower() == 'antigravitysuite.exe'):
+    target_name = _basename_lower(target)
+    if MANAGED_MARKER in args and ('windows_app.py' in args.lower() or target_name == 'antigravitysuite.exe'):
         return True
     if not target:
         return False
-    if Path(target).name.lower() == 'antigravity.exe':
+    if target_name == 'antigravity.exe':
         return True
     if antigravity_bin:
         try:
@@ -193,7 +199,7 @@ def takeover_shortcuts(
     updated = []
     for lnk, meta in matches:
         key = str(lnk.resolve())
-        target_name = Path(meta.get('target_path') or '').name.lower()
+        target_name = _basename_lower(meta.get('target_path') or '')
         already_managed = MANAGED_MARKER in (meta.get('arguments') or '') and (
             'windows_app.py' in (meta.get('arguments') or '').lower() or target_name == 'antigravitysuite.exe'
         )
@@ -253,7 +259,7 @@ def shortcut_status(data_dir, antigravity_bin=None, search_dirs=None, reader=rea
         for lnk, meta in matches
         if MANAGED_MARKER in (meta.get('arguments') or '') and (
             'windows_app.py' in (meta.get('arguments') or '').lower()
-            or Path(meta.get('target_path') or '').name.lower() == 'antigravitysuite.exe'
+            or _basename_lower(meta.get('target_path') or '') == 'antigravitysuite.exe'
         )
     ]
     return dict(

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from config import SUITE_DIR, load_config, save_config
+from config import SUITE_DIR, load_config, resolve_data_dir, save_config
 from platform_support.win32 import get_windows_autostart, set_windows_autostart
 from platform_support.win_shortcuts import restore_shortcuts, shortcut_status, takeover_shortcuts
 from server import create_app
@@ -357,7 +357,39 @@ def build_tray_icon(server_thread, cfg, overlay=None, on_quit=None):
     return tray
 
 
+def _configure_stdio():
+    """Ensure stdout/stderr are valid UTF-8 streams (safe under PyInstaller --noconsole and cp1252 Windows)."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, 'w', encoding='utf-8', errors='replace')
+    elif hasattr(sys.stdout, 'reconfigure'):
+        try:
+            sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, 'w', encoding='utf-8', errors='replace')
+    elif hasattr(sys.stderr, 'reconfigure'):
+        try:
+            sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
+
+
+def _configure_logging(data_dir):
+    handlers = []
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+    try:
+        log_dir = Path(data_dir).expanduser().resolve()
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        handlers.append(logging.FileHandler(log_dir / 'suite-desktop.log', encoding='utf-8'))
+    except OSError:
+        pass
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', handlers=handlers or None, force=True)
+
+
 def main(argv=None):
+    _configure_stdio()
     parser = argparse.ArgumentParser(description='Antigravity Suite Windows / 本地桌面版启动器')
     parser.add_argument('--host', default=None, help='监听地址（默认 127.0.0.1）')
     parser.add_argument('--port', type=int, default=None, help='监听端口（默认读取配置或 18888）')
@@ -373,11 +405,21 @@ def main(argv=None):
     parser.add_argument('--uninstall-autostart', action='store_true', help='移除当前用户 Windows 开机自启项并退出')
     args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-
     if args.data_dir:
-        os.environ['ANTIGRAVITY_SUITE_DATA'] = str(args.data_dir.resolve())
+        os.environ['ANTIGRAVITY_SUITE_DATA'] = str(args.data_dir.expanduser().resolve())
+    target_data_dir = resolve_data_dir(args.data_dir)
+    _configure_logging(target_data_dir)
 
+    try:
+        return _run_main(args, target_data_dir)
+    except SystemExit:
+        raise
+    except Exception:
+        logging.exception('Antigravity Suite 启动失败')
+        return 1
+
+
+def _run_main(args, target_data_dir):
     if args.install_autostart:
         cmd = build_autostart_command(args.port, args.data_dir)
         set_windows_autostart(True, command=cmd)
@@ -388,8 +430,11 @@ def main(argv=None):
         print('已移除当前用户开机自启动。')
         return 0
 
-    cfg = load_config()
+    cfg = load_config(target_data_dir)
     changed = False
+    if cfg.get('data_dir') != str(target_data_dir):
+        cfg['data_dir'] = str(target_data_dir)
+        changed = True
     if args.host:
         cfg['listen_host'] = args.host
         changed = True
@@ -405,7 +450,7 @@ def main(argv=None):
         cfg['local_mode'] = True
         changed = True
     if changed:
-        save_config(cfg)
+        save_config(cfg, target_data_dir)
 
     if args.takeover_shortcuts:
         res = takeover_shortcuts(cfg['data_dir'], SUITE_DIR, cfg.get('antigravity_bin'), port=args.port, custom_data_dir=args.data_dir)

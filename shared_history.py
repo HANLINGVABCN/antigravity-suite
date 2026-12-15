@@ -43,7 +43,7 @@ class SharedHistory:
         self.data_dir=Path(data_dir)
         self.legacy_root=self.data_dir/'shared-history'
         self.location=self.data_dir/'history-location.json'
-        self.root=Path(json.loads(self.location.read_text())['root']) if self.location.is_file() else self.legacy_root
+        self.root=Path(json.loads(self.location.read_text(encoding='utf-8'))['root']) if self.location.is_file() else self.legacy_root
         self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
         for name in DIRECTORIES:(self.root/name).mkdir(exist_ok=True,mode=0o700)
 

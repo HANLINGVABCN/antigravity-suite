@@ -489,7 +489,7 @@ class SuiteState:
                     starting_profile_id=self.starting_profile_id,diagnostics=self.diagnostics,
                     privacy=dict(enabled=True,browser_external_connections='blocked',client_ip_headers='removed',profile_homes='shared'),
                     history=self.profiles.history.summary(),
-                    common_runtime=self.profiles.native_runtime.status(),suite_version=((RESOURCE_DIR/'VERSION') if (RESOURCE_DIR/'VERSION').is_file() else (SUITE_DIR/'VERSION')).read_text().strip(),
+                    common_runtime=self.profiles.native_runtime.status(),suite_version=((RESOURCE_DIR/'VERSION') if (RESOURCE_DIR/'VERSION').is_file() else (SUITE_DIR/'VERSION')).read_text(encoding='utf-8').strip(),
                     native_session=dict(state='logged_out' if self.cfg.get('native_logged_out') else 'logged_in' if p else 'unknown'),
                     login_sessions=self.sessions.status(),exit_state=self.exit_state,
                     login_environment_ready=self.login_environment_open and bool(port),

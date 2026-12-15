@@ -106,7 +106,7 @@ def install(binary,data_dir,engine_running=False):
     original_digest=digest
     if MARKER.encode() in main:
         if not previous.is_file():raise ValueError('原生退出保护缺少原始备份记录，请先恢复客户端')
-        value=json.loads(previous.read_text())
+        value=json.loads(previous.read_text(encoding='utf-8'))
         if value['archive']!=str(archive) or value['patched_sha256']!=digest:raise ValueError('客户端有其他修改，拒绝覆盖')
         saved=Path(value['backup']);original_digest=value['original_sha256']
     if not saved.exists():shutil.copy2(archive,saved);os.chmod(saved,0o600)
@@ -131,7 +131,7 @@ def install(binary,data_dir,engine_running=False):
 def restore(data_dir):
     manifest=Path(data_dir)/'desktop-guard-backups/manifest.json'
     if not manifest.is_file():return False
-    value=json.loads(manifest.read_text());archive=Path(value['archive'])
+    value=json.loads(manifest.read_text(encoding='utf-8'));archive=Path(value['archive'])
     from discovery import engine_processes
     if any(Path(p['executable']).resolve().parent/'resources/app.asar'==archive for p in engine_processes()):
         raise ValueError('请先停止使用此本体的反重力实例，再恢复原生退出功能')

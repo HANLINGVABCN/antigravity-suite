@@ -181,6 +181,12 @@ def show_summary(plan, cfg):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description='后台安装配置向导；已有账号密码和验证器始终保留')
     parser.add_argument('--data-dir', type=Path, default=DATA_DIR, help='私有数据目录')
     parser.add_argument('--non-interactive', action='store_true', help='首次使用默认端口/admin/随机密码；已有配置保持原值')

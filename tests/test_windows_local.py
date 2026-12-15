@@ -388,3 +388,19 @@ def test_frozen_exe_autostart_shortcuts_and_windows_builder_helpers(tmp_path):
     assert '--restore-shortcuts' in iss and '--takeover-shortcuts' in iss
 
 
+def test_config_load_config_respects_dynamic_data_dir_and_cp1252_stdout(tmp_path, monkeypatch):
+    import io
+    import config
+
+    custom_dir = tmp_path / 'dynamic-data'
+    monkeypatch.setenv('ANTIGRAVITY_SUITE_DATA', str(custom_dir))
+    cp1252_buf = io.TextIOWrapper(io.BytesIO(), encoding='cp1252')
+    monkeypatch.setattr(sys, 'stdout', cp1252_buf)
+
+    cfg = config.load_config()
+    assert Path(cfg['data_dir']).resolve() == custom_dir.resolve()
+    assert (custom_dir / 'config.json').is_file()
+    assert (custom_dir / 'initial-credentials.txt').is_file()
+
+
+

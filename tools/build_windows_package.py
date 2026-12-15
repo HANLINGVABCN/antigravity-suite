@@ -184,33 +184,54 @@ def smoke_test_executable(exe_path):
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            deadline = time.monotonic() + 20.0
+            deadline = time.monotonic() + 30.0
             status_data = None
+            last_error = None
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     out, err = proc.communicate(timeout=3)
-                    raise RuntimeError(f'Exe exited early ({proc.returncode}): {err.decode(errors="replace")}')
+                    log_file = data_dir / 'suite-desktop.log'
+                    log_tail = log_file.read_text(encoding='utf-8', errors='replace')[-2000:] if log_file.is_file() else ''
+                    raise RuntimeError(
+                        f'Exe exited early ({proc.returncode}): stdout={out.decode(errors="replace")!r} '
+                        f'stderr={err.decode(errors="replace")!r} log={log_tail!r}'
+                    )
                 try:
                     with opener.open(f'http://127.0.0.1:{port}/__suite/api/status', timeout=2.0) as resp:
                         if resp.status == 200:
                             status_data = json.loads(resp.read().decode('utf-8'))
                             break
-                except Exception:
+                except Exception as exc:
+                    last_error = exc
                     time.sleep(0.3)
             if not status_data or status_data.get('local_mode') is not True:
-                raise RuntimeError(f'Smoke test failed: unexpected status payload {status_data}')
+                proc.terminate()
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate(timeout=3)
+                log_file = data_dir / 'suite-desktop.log'
+                log_tail = log_file.read_text(encoding='utf-8', errors='replace')[-2000:] if log_file.is_file() else ''
+                raise RuntimeError(
+                    f'Smoke test failed: status={status_data!r} last_error={last_error!r} '
+                    f'stdout={out.decode(errors="replace")!r} stderr={err.decode(errors="replace")!r} log={log_tail!r}'
+                )
+            if not (data_dir / 'config.json').is_file():
+                raise RuntimeError(f'Smoke test failed: --data-dir was not honored ({data_dir})')
             with opener.open(f'http://127.0.0.1:{port}/?portal=1', timeout=3.0) as resp:
                 body = resp.read().decode('utf-8', errors='replace')
                 if resp.status != 200 or 'Antigravity' not in body:
                     raise RuntimeError('Smoke test failed: portal page did not render')
             print(f'Smoke test passed: {exe_path.name} served v{status_data.get("suite_version")} on port {port}')
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
 
 
 def main(argv=None):

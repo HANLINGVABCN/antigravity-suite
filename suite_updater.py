@@ -69,7 +69,7 @@ def extract_release(archive,source,version):
             files[name]=digest.hexdigest()
     if any(name not in files for name in ('VERSION','server.py','config.py','requirements.txt','static/portal.html','update_worker.py','service_control.py')):
         raise ValueError('更新包缺少必要文件')
-    if (source/'VERSION').read_text().strip()!=version:raise ValueError('更新包版本与发布信息不一致')
+    if (source/'VERSION').read_text(encoding='utf-8').strip()!=version:raise ValueError('更新包版本与发布信息不一致')
     return files
 
 
@@ -104,7 +104,7 @@ class SuiteUpdater:
         path = RESOURCE_DIR / 'VERSION'
         if not path.is_file():
             path = SUITE_DIR / 'VERSION'
-        return path.read_text().strip()
+        return path.read_text(encoding='utf-8').strip()
 
     def job_status(self):
         try:return json.loads(self.status_file.read_text(encoding='utf-8'))
@@ -194,7 +194,7 @@ class SuiteUpdater:
             await self._download(archive['browser_download_url'],job/'source.zip',32*1024*1024,archive['size'])
             await self._download(checksum['browser_download_url'],job/'source.zip.sha256',4096,checksum['size'])
             progress(plan,'verifying','正在校验更新包及版本')
-            text=(job/'source.zip.sha256').read_text().strip()
+            text=(job/'source.zip.sha256').read_text(encoding='utf-8').strip()
             if not re.fullmatch(r'[a-fA-F0-9]{64}\s+\*?'+re.escape(name),text):raise ValueError('发布校验文件格式无效')
             expected=text.split()[0].lower();actual=hashlib.sha256((job/'source.zip').read_bytes()).hexdigest()
             if actual!=expected:raise ValueError('更新包 SHA256 不匹配')
@@ -207,4 +207,4 @@ class SuiteUpdater:
             await asyncio.to_thread(launch_worker,self.controller,sys.executable,job/'update_worker.py',job/'plan.json',plan['job_id'],job/'worker.log')
         except Exception:
             progress(plan,'error','可能是网络连接、下载校验、源码格式或更新进程启动失败；原服务未被修改')
-            if lock.is_file() and lock.read_text().strip()==plan['job_id']:lock.unlink()
+            if lock.is_file() and lock.read_text(encoding='utf-8').strip()==plan['job_id']:lock.unlink()

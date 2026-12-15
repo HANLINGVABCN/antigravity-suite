@@ -75,7 +75,7 @@ def recover(history):
     for folder in history.root.parent.glob('.history-transfer-*'):
         journal=folder/'journal.json'
         if folder.is_symlink() or not journal.is_file() or journal.is_symlink():continue
-        value=json.loads(journal.read_text())
+        value=json.loads(journal.read_text(encoding='utf-8'))
         if value.get('version')!=1 or value.get('root')!=str(history.root.resolve()):continue
         entries=value.get('entries')
         if (not isinstance(entries,list) or len(entries)>len(allowed)

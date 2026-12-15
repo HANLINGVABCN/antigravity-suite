@@ -189,14 +189,14 @@ def run_update(plan,service=control,health=check_running,build=build_environment
     os.umask(0o077)
     live=Path(plan['live']).resolve();source=Path(plan['source']).resolve();job=Path(plan['job_dir']).resolve()
     backup=job/'backup';backup.mkdir(mode=0o700,exist_ok=True)
-    old_version=(live/'VERSION').read_text().strip()
+    old_version=(live/'VERSION').read_text(encoding='utf-8').strip()
     source_manifest=plan['files']
     for name,expected in source_manifest.items():
         path=(source/name).resolve();path.relative_to(source)
         target=(live/name).resolve();target.relative_to(live)
         if hashlib.sha256(path.read_bytes()).hexdigest()!=expected:raise ValueError('下载后的源码校验失败')
     managed_path=Path(plan['data'])/'updates/installed-files.json'
-    prior=json.loads(managed_path.read_text()) if managed_path.is_file() else []
+    prior=json.loads(managed_path.read_text(encoding='utf-8')) if managed_path.is_file() else []
     names=sorted(set(source_manifest)|set(prior))
     from pathlib import PurePosixPath
     for name in names:
@@ -272,7 +272,7 @@ def run_update(plan,service=control,health=check_running,build=build_environment
             rollback_succeeded=restored,backup_dir=str(backup),current_version=old_version)
     finally:
         lock=Path(plan['data'])/'updates/update.lock'
-        if lock.is_file() and lock.read_text().strip()==plan['job_id']:lock.unlink()
+        if lock.is_file() and lock.read_text(encoding='utf-8').strip()==plan['job_id']:lock.unlink()
 
 
 if __name__=='__main__':
@@ -284,6 +284,6 @@ if __name__=='__main__':
         if plan:
             progress(plan,'error','可能是更新任务校验或恢复过程异常，请检查服务状态和私有备份')
             lock=Path(plan['data'])/'updates/update.lock'
-            if lock.is_file() and lock.read_text().strip()==plan['job_id']:lock.unlink()
+            if lock.is_file() and lock.read_text(encoding='utf-8').strip()==plan['job_id']:lock.unlink()
         # Keep credentials, command output and local paths out of public error messages.
         raise SystemExit('更新工作进程异常，请查看私有更新目录和服务日志')

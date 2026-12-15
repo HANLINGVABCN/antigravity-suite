@@ -22,7 +22,7 @@ class CliProxy:
     def __init__(self, manager):
         self.manager = manager
         self.registry = manager.data_dir / 'cli-launchers.json'
-        self.records = json.loads(self.registry.read_text()) if self.registry.is_file() else {}
+        self.records = json.loads(self.registry.read_text(encoding='utf-8')) if self.registry.is_file() else {}
 
     @staticmethod
     def runtime_path(spec):
@@ -102,7 +102,7 @@ class CliProxy:
                      binary=str(real), proxy_url=proxy_url or '', proxy_required=bool(required), ready=bool(ready), profile_id=profile_id)
         if runtime.is_symlink():
             raise ValueError('CLI 共用代理状态不能是符号链接')
-        if not runtime.is_file() or json.loads(runtime.read_text()) != value:
+        if not runtime.is_file() or json.loads(runtime.read_text(encoding='utf-8')) != value:
             atomic_json(runtime, value, uid=spec['native_uid'])
         return True
 
@@ -110,7 +110,7 @@ class CliProxy:
         for record in self.records.values():
             runtime = self.runtime_path(record)
             if runtime.is_file() and not runtime.is_symlink():
-                value = json.loads(runtime.read_text())
+                value = json.loads(runtime.read_text(encoding='utf-8'))
                 value['ready'] = False
                 atomic_json(runtime, value, uid=record['native_uid'])
 
