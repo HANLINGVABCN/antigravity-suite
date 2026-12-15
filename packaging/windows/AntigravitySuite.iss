@@ -1,6 +1,6 @@
 ; Antigravity Suite Windows Installer (Inno Setup 6, per-user non-UAC)
 #ifndef AppVersion
-  #define AppVersion "0.12.0"
+  #define AppVersion "0.12.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\AntigravitySuite"

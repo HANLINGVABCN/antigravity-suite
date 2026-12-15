@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.1 — 2026-12-15
+
+- **兼容 Agy Powertools 插件与原有快捷方式启动参数**：
+  - `ProcessSupervisor` 启动 Antigravity 时自动保留已接管官方快捷方式备份中的兼容参数（如 `--remote-debugging-port=0`）；同时在检测到用户目录已安装 `~/.gemini/config/plugins/agy-powertools` 插件时自动补上 `--remote-debugging-port=0`（并支持通过配置项 `antigravity_extra_args` 追加安全附加参数，严格禁止覆盖代理与隔离参数）。
+  - 解决通过 Antigravity Suite 启动反重力时 Agy Powertools 每次弹出「Powertools 这次没有随 Antigravity 一起加载」重启提示的问题，实现绑定代理与 Powertools 插件共存。
+
 ## 0.12.0 — 2026-12-15
 
 - **彻底重构 Windows 控制管理大厅为原生嵌入式 WebView2 单窗口（完全弃用 `msedge.exe --app=` 外部浏览器方案）**：
