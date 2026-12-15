@@ -2,15 +2,40 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
 import time
 from pathlib import Path
 
+from platform_support.fs import safe_ensure_dir, safe_own_tree, sqlite_ro_uri
+
 DIRECTORIES=('conversations','brain')
 DATABASE='conversation_summaries.db'
 HISTORY_ENTRIES=frozenset((*DIRECTORIES,DATABASE,DATABASE+'-wal',DATABASE+'-shm',DATABASE+'-journal'))
+
+
+def _quote_ident(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _safe_column_type(raw):
+    text = (raw or '').strip().upper()
+    if text in ('INTEGER', 'INT', 'TEXT', 'REAL', 'BLOB', 'NUMERIC', ''):
+        return text or 'BLOB'
+    return 'BLOB'
+
+
+def _existing_is_newer(existing_val, incoming_val):
+    if existing_val is None:
+        return False
+    if incoming_val is None:
+        return True
+    try:
+        return float(existing_val) >= float(incoming_val)
+    except (TypeError, ValueError):
+        return str(existing_val) >= str(incoming_val)
 
 
 class SharedHistory:
@@ -74,40 +99,61 @@ class SharedHistory:
         # Snapshot through SQLite so committed WAL data is included.
         with tempfile.TemporaryDirectory(dir=self.root,prefix='.db-import-') as tmp:
             snapshot=Path(tmp)/'source.db'
-            src=sqlite3.connect('file:'+source.as_posix()+'?mode=ro',uri=True)
+            src=sqlite3.connect(sqlite_ro_uri(source),uri=True)
             backup=sqlite3.connect(snapshot)
             try:src.backup(backup)
             finally:backup.close();src.close()
-            if not target.exists():
-                shutil.copy2(snapshot,target);os.chmod(target,0o600);return
             incoming=sqlite3.connect(snapshot);incoming.row_factory=sqlite3.Row
-            outgoing=sqlite3.connect(target)
+            incoming.execute('PRAGMA trusted_schema = OFF')
+            incoming.execute('PRAGMA query_only = ON')
+            outgoing=None
             try:
-                exists=incoming.execute("SELECT name FROM sqlite_master WHERE name='conversation_summaries'").fetchone()
+                exists=incoming.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_summaries'").fetchone()
                 if not exists:return
+                incoming_info=incoming.execute('PRAGMA table_info(conversation_summaries)').fetchall()
+                incoming_cols=[row[1] for row in incoming_info]
+                if 'conversation_id' not in incoming_cols:raise ValueError('无法合并对话索引，请保留备份并检查版本')
+                created_fresh=not target.exists()
+                outgoing=sqlite3.connect(target)
+                outgoing.execute('PRAGMA trusted_schema = OFF')
+                if created_fresh:
+                    col_defs=[]
+                    for row in incoming_info:
+                        col_name=row[1]
+                        col_type=_safe_column_type(row[2])
+                        pk=' PRIMARY KEY' if col_name=='conversation_id' else ''
+                        col_defs.append(_quote_ident(col_name)+' '+col_type+pk)
+                    outgoing.execute('CREATE TABLE IF NOT EXISTS conversation_summaries ('+', '.join(col_defs)+')')
                 target_columns={row[1] for row in outgoing.execute('PRAGMA table_info(conversation_summaries)')}
-                columns=[row[1] for row in incoming.execute('PRAGMA table_info(conversation_summaries)') if row[1] in target_columns]
+                columns=[c for c in incoming_cols if c in target_columns]
                 if 'conversation_id' not in columns:raise ValueError('无法合并对话索引，请保留备份并检查版本')
-                fields=','.join('"'+c.replace('"','""')+'"' for c in columns)
+                fields=','.join(_quote_ident(c) for c in columns)
                 query='INSERT OR REPLACE INTO conversation_summaries ('+fields+') VALUES ('+','.join('?' for _ in columns)+')'
                 for row in incoming.execute('SELECT '+fields+' FROM conversation_summaries'):
                     existing=outgoing.execute('SELECT last_modified_time FROM conversation_summaries WHERE conversation_id=?',(row['conversation_id'],)).fetchone()
-                    if existing and 'last_modified_time' in columns and str(existing[0])>=str(row['last_modified_time']):continue
+                    if existing and 'last_modified_time' in columns and _existing_is_newer(existing[0], row['last_modified_time']):continue
                     outgoing.execute(query,tuple(row[c] for c in columns))
                 # Merge the search index through its public FTS table, never shadow tables.
-                fts=incoming.execute("SELECT name FROM sqlite_master WHERE name='conversations_fts'").fetchone()
-                target_fts=outgoing.execute("SELECT name FROM sqlite_master WHERE name='conversations_fts'").fetchone()
+                fts=incoming.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='conversations_fts'").fetchone()
+                if created_fresh and fts and isinstance(fts[0],str) and re.match(r'(?i)^\s*CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`]?conversations_fts["`]?\s+USING\s+fts[45]\s*\([^;]+\)\s*$',fts[0].strip()):
+                    try:outgoing.execute(fts[0])
+                    except sqlite3.Error:pass
+                target_fts=outgoing.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='conversations_fts'").fetchone()
                 if fts and target_fts:
                     src_columns=[r[1] for r in incoming.execute('PRAGMA table_info(conversations_fts)')]
                     dst_columns=[r[1] for r in outgoing.execute('PRAGMA table_info(conversations_fts)')]
                     if src_columns==dst_columns and 'conversation_id' in src_columns:
-                        names=','.join('"'+c+'"' for c in src_columns)
+                        names=','.join(_quote_ident(c) for c in src_columns)
                         for (cid,) in incoming.execute('SELECT DISTINCT conversation_id FROM conversations_fts'):
                             if outgoing.execute('SELECT 1 FROM conversations_fts WHERE conversation_id=? LIMIT 1',(cid,)).fetchone():continue
                             rows=incoming.execute('SELECT '+names+' FROM conversations_fts WHERE conversation_id=?',(cid,))
                             outgoing.executemany('INSERT INTO conversations_fts ('+names+') VALUES ('+','.join('?' for _ in src_columns)+')',[tuple(r) for r in rows])
                 outgoing.commit()
-            finally:incoming.close();outgoing.close()
+                if created_fresh:
+                    os.chmod(target,0o600)
+            finally:
+                incoming.close()
+                if outgoing is not None:outgoing.close()
 
     def merge_native(self,native):
         native=Path(native)
@@ -123,16 +169,11 @@ class SharedHistory:
         database=self.root/DATABASE
         if database.is_file():self.merge_database(database,native/DATABASE)
         if uid is not None and hasattr(os,'geteuid') and os.geteuid()==0:
-            import pwd
-            gid=pwd.getpwuid(uid).pw_gid
-            if native.stat().st_uid==os.geteuid():os.chown(native,uid,gid)
+            safe_ensure_dir(native, mode=0o700, uid=uid)
             paths=[native/name for name in DIRECTORIES]+[native/DATABASE]
             for path in paths:
                 if path.exists() and not path.is_symlink():
-                    os.chown(path,uid,gid)
-                    if path.is_dir():
-                        for item in path.rglob('*'):
-                            if not item.is_symlink():os.chown(item,uid,gid)
+                    safe_own_tree(path, uid)
 
     def attach(self,home):
         native=Path(home)/'.gemini/antigravity'
@@ -164,7 +205,7 @@ class SharedHistory:
     def backup_database(self, target):
         source=self.root/DATABASE
         if not source.is_file():return False
-        src=sqlite3.connect('file:'+source.as_posix()+'?mode=ro',uri=True)
+        src=sqlite3.connect(sqlite_ro_uri(source),uri=True)
         dest=sqlite3.connect(target)
         try:src.backup(dest)
         finally:dest.close();src.close()

@@ -5,6 +5,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from platform_support.fs import atomic_replace, unlink_with_retry
+
 
 class HistoryTransfer:
     def __init__(self,history,sources,mode):
@@ -15,7 +17,7 @@ class HistoryTransfer:
         self.builder=SharedHistory(self.folder/'new');self.changed=[];self.committed=False
         self.journal=self.folder/'journal.json';self.planned=[]
         self.entries=(*DIRECTORIES,DATABASE,DATABASE+'-wal',DATABASE+'-shm',DATABASE+'-journal','conflicts')
-        self.uid=history.root.stat().st_uid
+        self.uid=history.root.stat().st_uid if hasattr(os,'geteuid') else 0
         try:
             if mode=='merge':self.builder.merge_native(history.root)
             for source in sources:self.builder.merge_native(source)
@@ -32,10 +34,10 @@ class HistoryTransfer:
                 if target.is_symlink():raise ValueError('覆盖导入不能替换聊天库以外的链接')
                 existed=target.exists()
                 self.planned.append(dict(name=name,existed=existed));self.record('applying')
-                if existed:os.replace(target,self.old/name)
+                if existed:atomic_replace(target,self.old/name)
                 self.changed.append((name,existed))
                 if incoming.exists():
-                    os.replace(incoming,target)
+                    atomic_replace(incoming,target)
                     if hasattr(os,'geteuid') and os.geteuid()==0:own_tree(target,self.uid)
             return self
         except Exception:
@@ -46,8 +48,8 @@ class HistoryTransfer:
             name,existed=self.changed[-1]
             target=self.history.root/name
             if target.is_dir():shutil.rmtree(target)
-            else:target.unlink(missing_ok=True)
-            if existed and (self.old/name).exists():os.replace(self.old/name,target)
+            else:unlink_with_retry(target)
+            if existed and (self.old/name).exists():atomic_replace(self.old/name,target)
             self.changed.pop()
 
     def record(self,phase):
@@ -86,6 +88,6 @@ def recover(history):
                 if old.is_symlink() or target.is_symlink():raise ValueError('聊天导入恢复路径被修改')
                 if old.exists() or not entry['existed']:
                     if target.is_dir():shutil.rmtree(target)
-                    else:target.unlink(missing_ok=True)
-                    if old.exists():os.replace(old,target)
+                    else:unlink_with_retry(target)
+                    if old.exists():atomic_replace(old,target)
         shutil.rmtree(folder)

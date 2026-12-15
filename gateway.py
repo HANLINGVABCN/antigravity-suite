@@ -135,10 +135,11 @@ async def proxy(request, _retried=False):
             out = clean_headers(upstream.headers)
             out['X-Accel-Buffering']='no'
             out.popall('Link',None)  # Prevent origin-supplied external preconnect/preload hints.
-            location=out.get('Location')
-            if location:
+            locations=out.popall('Location',[])
+            if locations:
+                location=locations[0]
                 destination=URL(target).join(URL(location))
-                if destination.origin()!=URL(target).origin():
+                if destination.origin()!=URL(target).origin() or destination.raw_path_qs.startswith(('//','/\\')):
                     return web.json_response({'ok':False,'error':'隐私保护已阻止外部跳转，请在配置大厅授权账号'},status=403)
                 out['Location']=destination.raw_path_qs
             out.popall('Refresh',None)
@@ -217,12 +218,19 @@ async def proxy(request, _retried=False):
 
 
 async def websocket(request, url, headers, ssl_option):
+    from urllib.parse import urlsplit
+    origin = request.headers.get('Origin')
+    if origin and urlsplit(origin).netloc != request.host:
+        return web.json_response({'ok': False, 'error': 'WebSocket 请求来源不匹配'}, status=403)
+    if request.headers.get('Sec-Fetch-Site', '').lower() == 'cross-site':
+        return web.json_response({'ok': False, 'error': '已阻止跨站 WebSocket 连接'}, status=403)
     state = request.app['state']
     protocols = [p.strip() for p in request.headers.get('Sec-WebSocket-Protocol', '').split(',') if p.strip()]
     for k in ['Sec-WebSocket-Key', 'Sec-WebSocket-Version', 'Sec-WebSocket-Extensions', 'Sec-WebSocket-Protocol']:
         headers.popall(k, None)
+    ws_ssl = True if ssl_option is None else ssl_option
     try:
-        remote = await state.http.ws_connect(url, headers=headers, protocols=protocols, ssl=ssl_option,
+        remote = await state.http.ws_connect(url, headers=headers, protocols=protocols, ssl=ws_ssl,
                                             autoping=False, max_msg_size=0)
     except (ClientError, OSError, asyncio.TimeoutError, AttributeError) as error:
         logging.warning('WebSocket 连接 %s 失败: %s: %s', url.path, type(error).__name__, error)
@@ -230,13 +238,14 @@ async def websocket(request, url, headers, ssl_option):
         if new_port:
             scheme = _backend_scheme(state)
             retry_ssl = _backend_ssl(state, scheme)
+            retry_ws_ssl = True if retry_ssl is None else retry_ssl
             target = '%s://127.0.0.1:%d' % (scheme, new_port)
             retry_url = URL(target + request.raw_path, encoded=True)
             headers['Host'] = '127.0.0.1:%d' % new_port
             for k in ['Origin', 'Referer', 'X-Forwarded-Host']:
                 if k in headers: headers[k] = target + ('/' if k == 'Referer' else '')
             try:
-                remote = await state.http.ws_connect(retry_url, headers=headers, protocols=protocols, ssl=retry_ssl,
+                remote = await state.http.ws_connect(retry_url, headers=headers, protocols=protocols, ssl=retry_ws_ssl,
                                                     autoping=False, max_msg_size=0)
             except (ClientError, OSError, asyncio.TimeoutError, AttributeError):
                 return web.json_response({'ok': False, 'error': 'WebSocket 连接失败'}, status=502)

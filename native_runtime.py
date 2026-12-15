@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 
 from config import atomic_json
+from platform_support.fs import safe_own_tree
+from platform_support.paths import default_config_dir
 
 
 NAMES = ('jetski-standalone-oauth-token', 'Antigravity_config', 'gemini_antigravity', 'antigravity_credentials')
@@ -14,18 +16,12 @@ NAMES = ('jetski-standalone-oauth-token', 'Antigravity_config', 'gemini_antigrav
 def targets(home, config_dir=None):
     home=Path(home)
     return dict(zip(NAMES,(home/'.gemini/jetski-standalone-oauth-token',
-        Path(config_dir) if config_dir else home/'.config/Antigravity',
+        Path(config_dir) if config_dir else default_config_dir(home),
         home/'.gemini/antigravity',home/'.config/antigravity')))
 
 
 def own_tree(path, uid):
-    if not hasattr(os,'chown'):
-        return
-    import pwd
-    gid=pwd.getpwuid(uid).pw_gid
-    for item in [Path(path)]+list(Path(path).rglob('*')) if Path(path).is_dir() else [Path(path)]:
-        if not item.is_symlink():
-            os.chown(item,uid,gid)
+    safe_own_tree(path, uid)
 
 
 class NativeRuntime:
@@ -51,7 +47,8 @@ class NativeRuntime:
         if spec.get('runtime_kind')=='internal-login':
             home=Path(spec['native_home']).resolve()
             allowed={(data/'login-environment/home').resolve(),self.manager.legacy_home.resolve()}
-            if home not in allowed or Path(spec['native_config_dir']).resolve()!=home/'.config/Antigravity':raise ValueError('内部登录运行目录无效')
+            valid_configs={(home/'.config/Antigravity').resolve(), default_config_dir(home).resolve()}
+            if home not in allowed or Path(spec['native_config_dir']).resolve() not in valid_configs:raise ValueError('内部登录运行目录无效')
             return
         for name in ('native_home','native_config_dir'):
             path=Path(spec[name]).resolve()

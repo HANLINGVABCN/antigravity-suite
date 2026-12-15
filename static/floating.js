@@ -487,26 +487,38 @@
                 body: body
             });
 
-            // Poll until ready
+            // Poll until ready (serialized to avoid overlapping polls and duplicate buttons)
             let attempts = 0;
+            let polling = false;
+            let finished = false;
             const timer = setInterval(async () => {
+                if (polling || finished) return;
+                polling = true;
                 attempts++;
                 try {
                     const chk = await suiteFetch("/__suite/api/status");
                     const st = await chk.json();
                     if (st.antigravity_ready && !st.starting_profile_id && (!profileId || st.active_profile?.id === profileId)) {
+                        finished = true;
                         clearInterval(timer);
                         document.getElementById("ag-mask-title").textContent = "✅ 切换成功！";
-                        document.getElementById("ag-mask-desc").textContent = "正在无缝刷新 Web IDE 视图...";
                         document.getElementById("ag-mask-desc").textContent = "启动已完成，点击下方按钮进入。";
-                        const enter = document.createElement("button");
-                        enter.className = "ag-btn ag-btn-primary"; enter.textContent = "进入";
-                        enter.onclick = () => window.location.reload();
-                        mask.appendChild(enter);
+                        if (!mask.querySelector(".ag-mask-enter-btn")) {
+                            const enter = document.createElement("button");
+                            enter.className = "ag-btn ag-btn-primary ag-mask-enter-btn";
+                            enter.textContent = "进入";
+                            enter.onclick = () => window.location.reload();
+                            mask.appendChild(enter);
+                        }
+                        return;
                     }
                 } catch (e) {}
+                finally {
+                    polling = false;
+                }
 
-                if (attempts > 45) {
+                if (attempts > 45 && !finished) {
+                    finished = true;
                     clearInterval(timer);
                     alert("服务启动超时，请刷新重试！");
                     mask.classList.remove("active");

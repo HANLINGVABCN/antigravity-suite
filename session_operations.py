@@ -4,12 +4,17 @@ import copy
 import hashlib
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 from config import atomic_json
 from native_runtime import own_tree
+from platform_support.fs import unlink_with_retry
+from platform_support.paths import default_config_dir
+
+IS_WINDOWS = sys.platform == 'win32'
 
 
 class SessionOperations:
@@ -26,7 +31,7 @@ class SessionOperations:
         if not create:return None
         home=s.profiles.legacy_home;home.mkdir(parents=True,exist_ok=True,mode=0o700)
         return dict(id=hashlib.sha256(str(home.resolve()).encode()).hexdigest()[:32],runtime_kind='internal-login',
-            native_home=str(home.resolve()),native_config_dir=str(home.resolve()/'.config/Antigravity'),
+            native_home=str(home.resolve()),native_config_dir=str(default_config_dir(home.resolve())),
             native_uid=os.geteuid() if hasattr(os,'geteuid') else 0,native_binary=s.cfg['antigravity_bin'],
             native_display=s.cfg['display_num'],native_env={},available=True)
 
@@ -35,6 +40,10 @@ class SessionOperations:
 
     async def ensure_desktop_guard(self):
         s=self.state
+        if IS_WINDOWS and not s.cfg.get('enable_windows_desktop_guard'):
+            self.desktop_status=dict(installed=False,skipped_windows=True,
+                reason='Windows 本地模式未修改官方 app.asar；请通过配置大厅或系统托盘安全切号')
+            return self.desktop_status
         from process_supervisor import ProcessSupervisor
         if not isinstance(s.supervisor,ProcessSupervisor):return self.desktop_status
         if not Path(s.cfg['antigravity_bin']).is_file():return self.desktop_status
@@ -117,7 +126,7 @@ class SessionOperations:
                 if token.exists():
                     if token.is_symlink():raise ValueError('当前登录文件不能是符号链接')
                     previous_token=token.read_bytes()
-                    token.unlink()
+                    unlink_with_retry(token)
                 s.active=None;s.loaded=None;s.profiles.native_runtime.detach();s.profiles.native_runtime.clear_ignored_login()
                 s.sessions.exited(spec);s.cfg['native_logged_out']=True;s.cfg['login_environment']=True
                 if not was_running and old_profile:s.native_runtime_proxy_id=old_profile.get('proxy_id') or None

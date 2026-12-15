@@ -18,7 +18,7 @@ def process_identity(process, home, uid, binary):
         executable = os.readlink(process / 'exe').removesuffix(' (deleted)')
         if Path(executable).resolve() != binary:
             return None
-        env = dict(part.split('=', 1) for part in (process / 'environ').read_bytes().decode().split('\0') if '=' in part)
+        env = dict(part.split('=', 1) for part in (process / 'environ').read_bytes().decode('utf-8', errors='replace').split('\0') if '=' in part)
         if Path(env.get('HOME', '/')).resolve() != home:
             return None
         return fields[19]

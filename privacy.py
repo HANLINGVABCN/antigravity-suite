@@ -41,20 +41,25 @@ def normalize_upstream_headers(headers):
     headers['Accept-Language'] = NORMALIZED_ACCEPT_LANGUAGE
 
 
+_SAFE_HOST_RE = re.compile(r'^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$')
+
+
 def content_policy(request):
     # Reject cross-origin browser traffic, including fetch, beacon, frames and fonts.
     # OAuth is a deliberate top-level navigation from the manager, not a subresource.
-    host = request.host
+    host = request.host if _SAFE_HOST_RE.fullmatch(request.host or '') else ''
+    ws_sources = (' ws://' + host + ' wss://' + host) if host else ''
     return ("default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; "
-            "connect-src 'self' ws://" + host + " wss://" + host + "; "
-            "frame-src 'self' blob:; worker-src 'self' blob:; media-src 'self' data: blob:; "
+            "connect-src 'self'" + ws_sources + "; "
+            "frame-src 'self' blob:; frame-ancestors 'none'; worker-src 'self' blob:; media-src 'self' data: blob:; "
             "object-src 'none'; base-uri 'self'; form-action 'self'")
 
 
 def privacy_headers(request):
     return {'Content-Security-Policy': content_policy(request), 'Referrer-Policy': 'no-referrer',
             'X-DNS-Prefetch-Control': 'off', 'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
             'Permissions-Policy': 'camera=(), microphone=(self), geolocation=(), display-capture=()'}
 
 

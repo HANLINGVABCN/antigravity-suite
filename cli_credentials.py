@@ -10,6 +10,11 @@ import time
 from pathlib import Path
 
 from config import atomic_json
+from platform_support.fs import safe_ensure_dir
+from platform_support.paths import windows_cli_candidates
+from platform_support.win32 import win_stop_cli
+
+IS_WINDOWS = sys.platform == 'win32'
 
 
 class CliCredentials:
@@ -18,6 +23,15 @@ class CliCredentials:
         self._binaries = {}
 
     def binary(self, home):
+        if IS_WINDOWS:
+            candidates = list(windows_cli_candidates(home))
+            found = shutil.which('agy')
+            if found:
+                candidates.append(Path(found))
+            for candidate in candidates:
+                if candidate.is_file() and candidate.suffix.lower() == '.exe':
+                    return candidate.resolve()
+            return None
         if os.name != 'posix':
             return None
         candidates = [Path(home) / '.local/bin/agy']
@@ -78,6 +92,8 @@ class CliCredentials:
             return 0
 
     def ensure(self, spec, prefer_native=False):
+        if IS_WINDOWS:
+            return False
         if not self.binary(spec['native_home']):
             return False
         source, alias = self.paths(spec)
@@ -111,15 +127,9 @@ class CliCredentials:
         if adopt:
             if source.exists() and source.read_bytes() != source_before:
                 raise ValueError('桌面凭据正在更新，请稍后重试 CLI 共用登录')
-            atomic_json(source, json.loads(alias_before))
-            os.chown(source, uid, gid)
-        root_created = not source.parent.exists()
-        folder_created = not alias.parent.exists()
-        alias.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if root_created:
-            os.chown(source.parent, uid, gid)
-        if folder_created:
-            os.chown(alias.parent, uid, gid)
+            atomic_json(source, json.loads(alias_before), uid=uid)
+        safe_ensure_dir(source.parent, mode=0o700, uid=uid)
+        safe_ensure_dir(alias.parent, mode=0o700, uid=uid)
         fd, temporary = tempfile.mkstemp(dir=alias.parent, prefix='.shared-cli-login-')
         os.close(fd)
         os.unlink(temporary)
@@ -136,6 +146,8 @@ class CliCredentials:
 
     def stop(self, spec):
         binary = self.binary(spec['native_home'])
+        if IS_WINDOWS:
+            return win_stop_cli(binary) if binary else 0
         if not binary or not Path('/proc').is_dir():
             return 0
         uid = spec['native_uid']

@@ -1,2 +1,3 @@
 -r requirements-dev.txt
-playwright>=1.55,<2
+playwright>=1.55,<1.65; python_version < "3.10"
+playwright>=1.65.2,<2; python_version >= "3.10"

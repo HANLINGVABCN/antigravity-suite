@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hmac
 import io
 import secrets
 import time
@@ -7,6 +8,14 @@ import time
 from aiohttp import web
 from config import atomic_json,check_password
 from two_factor import new_secret,new_recovery_codes,matching_counter,check_factor,provisioning_uri
+
+
+def _session_matches(expected, supplied):
+    if expected is None and supplied is None:
+        return True
+    if not isinstance(expected, str) or not isinstance(supplied, str):
+        return False
+    return hmac.compare_digest(expected, supplied)
 
 
 def commit_security(state, updates, keep_transport=None):
@@ -21,7 +30,8 @@ def commit_security(state, updates, keep_transport=None):
 
 
 def current_attempts(state, request):
-    key=request.remote or 'unknown'
+    from server import client_ip
+    key=client_ip(request, state.cfg)
     now=time.monotonic()
     state.security_attempts={ip:[t for t in tries if now-t<60] for ip,tries in state.security_attempts.items() if any(now-t<60 for t in tries)}
     attempts=state.security_attempts.setdefault(key,[])
@@ -31,7 +41,12 @@ def current_attempts(state, request):
 
 async def verify_current(state, request, data, require_factor=None):
     attempts=current_attempts(state,request)
-    password_ok=await asyncio.to_thread(check_password,data.get('current_password',''),state.cfg['auth_password_hash'])
+    sem=getattr(state,'password_semaphore',None)
+    if sem is not None:
+        async with sem:
+            password_ok=await asyncio.to_thread(check_password,data.get('current_password',''),state.cfg['auth_password_hash'])
+    else:
+        password_ok=await asyncio.to_thread(check_password,data.get('current_password',''),state.cfg['auth_password_hash'])
     if not password_ok:
         attempts.append(time.monotonic());raise ValueError('当前管理员密码不正确')
     needed=state.cfg.get('mfa_enabled',False) if require_factor is None else require_factor
@@ -60,7 +75,7 @@ async def security_api(request,state,path,data):
             return result(enabled=bool(state.cfg.get('mfa_enabled')),recovery_codes_remaining=len(state.cfg.get('mfa_recovery_hashes',[])))
         if path=='system/security/qr' and request.method=='GET':
             item=state.pending_mfa.get(request.query.get('setup_token'))
-            if not item or item['session']!=request.cookies.get('ag_session'):raise ValueError('绑定已过期，请重新生成二维码')
+            if not item or not _session_matches(item['session'], request.cookies.get('ag_session')):raise ValueError('绑定已过期，请重新生成二维码')
             # Generate locally: neither the URI nor secret is sent to a QR service.
             import qrcode
             from qrcode.image.svg import SvgPathImage
@@ -81,13 +96,13 @@ async def security_api(request,state,path,data):
             return result(setup_token=token,secret=secret,otpauth_uri=uri,expires_in=600)
         if path=='system/security/cancel':
             token=data.get('setup_token');item=state.pending_mfa.get(token)
-            if item and item['session']==request.cookies.get('ag_session'):state.pending_mfa.pop(token,None)
+            if item and _session_matches(item['session'], request.cookies.get('ag_session')):state.pending_mfa.pop(token,None)
             return result()
         if path=='system/security/enable':
             if state.cfg.get('mfa_enabled'):raise ValueError('验证器已经开启')
             await verify_current(state,request,data,require_factor=False)
             item=state.pending_mfa.get(data.get('setup_token'))
-            if not item or item['session']!=request.cookies.get('ag_session'):raise ValueError('绑定已过期，请重新生成二维码')
+            if not item or not _session_matches(item['session'], request.cookies.get('ag_session')):raise ValueError('绑定已过期，请重新生成二维码')
             counter=matching_counter(item['secret'],data.get('code',''))
             if counter is None:
                 current_attempts(state,request).append(time.monotonic())

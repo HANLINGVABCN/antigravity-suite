@@ -3,28 +3,24 @@ import hmac
 import json
 import os
 import secrets
-import tempfile
+import sys
 import platform
 from pathlib import Path
 
-SUITE_DIR = Path(__file__).resolve().parent
-DATA_DIR = Path(os.environ.get('ANTIGRAVITY_SUITE_DATA', str(SUITE_DIR / 'data'))).resolve()
+from platform_support.fs import atomic_write_bytes
+from platform_support.paths import default_antigravity_bin, default_data_dir
+
+IS_WINDOWS = sys.platform == 'win32'
+IS_FROZEN = bool(getattr(sys, 'frozen', False))
+SUITE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+RESOURCE_DIR = Path(getattr(sys, '_MEIPASS', SUITE_DIR)).resolve()
+DATA_DIR = default_data_dir(SUITE_DIR)
 PROFILES_DIR = DATA_DIR / 'profiles'
 CONFIG_FILE = DATA_DIR / 'config.json'
 
-def atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(value, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
+def atomic_json(path, value, uid=None):
+    payload = json.dumps(value, ensure_ascii=False, indent=2).encode('utf-8')
+    atomic_write_bytes(path, payload, mode=0o600, uid=uid)
 
 def hash_password(password):
     salt = secrets.token_hex(16)
@@ -45,14 +41,15 @@ def generate_secure_password(length=20):
 def default_config(data_dir=None):
     data_dir = Path(data_dir).resolve() if data_dir is not None else DATA_DIR
     artifact='linux-arm' if platform.machine().lower() in ('aarch64','arm64') else 'linux-x64'
-    existing='/opt/Antigravity/antigravity' if Path('/opt/Antigravity/antigravity').is_file() else '/opt/antigravity/antigravity'
+    existing=default_antigravity_bin()
     return dict(listen_host='127.0.0.1', listen_port=18888, auth_user='admin',
                auth_password_hash='', session_secret=secrets.token_hex(32),
                mfa_enabled=False,mfa_secret='',mfa_recovery_hashes=[],mfa_last_counter=-1,
                default_profile_id=None, active_profile_id=None,
-               antigravity_bin=existing, display_num=':99',
+               antigravity_bin=existing, display_num='' if IS_WINDOWS else ':99',
                runtime_home=str(data_dir / 'runtime-home'), profiles_dir=str(data_dir / 'profiles'),
                backend_scheme='https', backend_verify_tls=False, trusted_proxy=False,
+               local_mode=IS_WINDOWS, enforce_managed_launch=IS_WINDOWS, overlay_enabled=IS_WINDOWS,
                cookie_secure='auto', core_deb_url='https://storage.googleapis.com/antigravity-public/antigravity-hub/2.29.0-5723181030440960/'+artifact+'/Antigravity.deb')
 
 def load_config():

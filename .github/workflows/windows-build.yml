@@ -1,0 +1,65 @@
+name: Build Windows Packages
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      skip_installer:
+        description: 'Skip Inno Setup installer (build portable ZIP only)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable ZIP & Installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-windows.txt
+
+      - name: Install runtime, tray and PyInstaller dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-windows.txt pyinstaller
+
+      - name: Ensure Inno Setup 6 is available
+        if: ${{ !inputs.skip_installer }}
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') -and -not (Get-Command ISCC -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows packages and run executable smoke test
+        shell: pwsh
+        run: |
+          $extra = @('--output', 'dist', '--smoke-test')
+          if ('${{ inputs.skip_installer }}' -eq 'true') { $extra += '--skip-installer' }
+          python tools/build_windows_package.py @extra
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-suite-windows-packages
+          path: |
+            dist/AntigravitySuite-*-win64-portable.zip
+            dist/AntigravitySuite-*-win64-portable.zip.sha256
+            dist/AntigravitySuite-*-win64-setup.exe
+            dist/AntigravitySuite-*-win64-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 30

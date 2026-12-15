@@ -157,7 +157,10 @@ def check_listen_port(plan, data_dir):
     try:
         for family,kind,proto,_,address in socket.getaddrinfo(host,port,type=socket.SOCK_STREAM):
             with socket.socket(family,kind,proto) as listener:
-                listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                if sys.platform == 'win32' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 listener.bind(address)
     except OSError as error:
         raise ValueError('监听地址或端口无法使用，请检查地址和占用情况后重新选择端口') from error

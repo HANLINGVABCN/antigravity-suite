@@ -80,15 +80,16 @@ class CoreInstaller:
 
     async def install(self):
         try:
-            if platform.system() != 'Linux': raise RuntimeError('网页安装需要 Linux 环境')
+            if platform.system() != 'Linux': raise RuntimeError('网页安装需要 Linux 环境，Windows 请直接使用官方安装程序')
             url = self.cfg['core_deb_url']
             parsed = urlsplit(url)
-            if parsed.scheme != 'https' or parsed.hostname != 'storage.googleapis.com':
-                raise ValueError('安装包必须来自 Google 官方 HTTPS 下载地址')
+            if (parsed.scheme != 'https' or parsed.hostname != 'storage.googleapis.com'
+                    or not parsed.path.startswith('/antigravity-public/antigravity-hub/')):
+                raise ValueError('安装包必须来自 Google 官方 Antigravity HTTPS 下载路径')
             with tempfile.TemporaryDirectory(prefix='antigravity-install-') as tmp:
                 deb = Path(tmp) / 'Antigravity.deb'
                 self.state.update(status='downloading', message='正在下载官方安装包')
-                await self.run(['curl', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https',
+                await self.run(['curl', '--fail', '--location', '--max-redirs', '5', '--proto', '=https', '--proto-redir', '=https',
                                 '--connect-timeout', '20', '--max-time', '600', '--output', str(deb), url])
                 expected = self.cfg.get('core_deb_sha256')
                 if expected:
@@ -113,7 +114,7 @@ class CoreInstaller:
                 previous=root.with_name(root.name+'.previous')
                 if previous.exists(): await asyncio.to_thread(shutil.rmtree,previous)
                 if root.exists(): os.replace(root,previous)
-                try: await asyncio.to_thread(shutil.copytree,candidates[0].parent,root)
+                try: await asyncio.to_thread(shutil.copytree,candidates[0].parent,root,symlinks=True)
                 except Exception:
                     if root.exists(): await asyncio.to_thread(shutil.rmtree,root)
                     if previous.exists(): os.replace(previous,root)

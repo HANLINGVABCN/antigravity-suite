@@ -2,13 +2,18 @@
 import hashlib
 import json
 import os
-import pwd
 import shlex
 import sys
 import tempfile
 from pathlib import Path
 
 from config import atomic_json
+from platform_support.fs import safe_ensure_dir
+
+try:
+    import pwd
+except ImportError:
+    pwd = None
 
 MARKER = '# Antigravity Suite managed CLI launcher v1'
 
@@ -25,7 +30,10 @@ class CliProxy:
 
     def publish(self, spec, proxy_url=None, required=False, ready=True, profile_id=None):
         home = Path(spec['native_home']).resolve()
-        entry = home / '.local/bin/agy'
+        bin_dir = home / '.local/bin'
+        entry = bin_dir / 'agy'
+        if bin_dir.is_symlink() or entry.is_symlink():
+            raise ValueError('CLI 启动目录或入口不能是符号链接')
         if not entry.is_file() or not self.manager.cli_credentials.binary(home):
             return False
         if entry.stat().st_mode & 0o6000:
@@ -43,9 +51,7 @@ class CliProxy:
         for folder in (home / '.local', home / '.local/share', runtime.parent):
             if folder.is_symlink():
                 raise ValueError('CLI 共用代理目录不能指向其他目录')
-            if not folder.exists():
-                folder.mkdir(mode=0o700)
-                os.chown(folder, spec['native_uid'], pwd.getpwuid(spec['native_uid']).pw_gid)
+            safe_ensure_dir(folder, mode=0o700, uid=spec['native_uid'])
         interpreter = getattr(sys, '_base_executable', sys.executable)
         driver = runtime.parent / 'launcher.py'
         driver_content = Path(__file__).with_name('cli_launcher.py').read_bytes()
@@ -97,8 +103,7 @@ class CliProxy:
         if runtime.is_symlink():
             raise ValueError('CLI 共用代理状态不能是符号链接')
         if not runtime.is_file() or json.loads(runtime.read_text()) != value:
-            atomic_json(runtime, value)
-            os.chown(runtime, spec['native_uid'], value['gid'])
+            atomic_json(runtime, value, uid=spec['native_uid'])
         return True
 
     def suspend(self):
@@ -107,8 +112,7 @@ class CliProxy:
             if runtime.is_file() and not runtime.is_symlink():
                 value = json.loads(runtime.read_text())
                 value['ready'] = False
-                atomic_json(runtime, value)
-                os.chown(runtime, record['native_uid'], pwd.getpwuid(record['native_uid']).pw_gid)
+                atomic_json(runtime, value, uid=record['native_uid'])
 
     def restore(self):
         restored = 0

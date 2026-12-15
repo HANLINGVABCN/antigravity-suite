@@ -2,6 +2,7 @@ import base64
 import asyncio
 import datetime
 import hashlib
+import hmac
 import html
 import os
 import secrets
@@ -21,9 +22,17 @@ def b64(data): return base64.urlsafe_b64encode(data).decode().rstrip('=')
 async def google_api(request, s, path, data):
     if path == 'auth/google/callback' and request.method == 'GET':
         value = html.escape(str(request.url), quote=True)
+        auto_notify = ''
+        if hasattr(s, 'is_local_mode') and s.is_local_mode():
+            auto_notify = (
+                '<script>(function(){try{if(window.opener&&window.opener!==window){'
+                'window.opener.postMessage({type:"ag_suite_oauth_callback",url:window.location.href},window.location.origin);'
+                'var note=document.getElementById("auto-note");if(note){note.textContent="已自动将回调地址传回控制管理大厅，请切回大厅选择代理并保存。";}'
+                '}}catch(e){}})();</script>'
+            )
         return web.Response(text='<html lang="zh-CN"><meta charset="utf-8"><title>授权回调</title>'
-                           '<p>请将地址栏的完整网址复制回配置大厅。提交并验证后才能确认授权成功。</p>'
-                           '<input style="width:95%" readonly value="' + value + '"></html>', content_type='text/html')
+                           '<p id="auto-note">请将地址栏的完整网址复制回配置大厅。提交并验证后才能确认授权成功。</p>'
+                           '<input style="width:95%" readonly value="' + value + '">' + auto_notify + '</html>', content_type='text/html')
     if request.method != 'POST': raise web.HTTPMethodNotAllowed(request.method, ['POST'])
     now = time.time()
     client_id,client_secret=await asyncio.to_thread(resolve_registration,s.cfg)
@@ -50,7 +59,15 @@ async def google_api(request, s, path, data):
         if pasted_state != state: raise ValueError('回调网址与当前授权会话不匹配')
         code = query.get('code', [''])[0]
     info = s.pending_oauth.get(state)
-    if not code or not info or info['session'] != request.cookies.get('ag_session'):
+    expected_session = info['session'] if info else None
+    supplied_session = request.cookies.get('ag_session')
+    if expected_session is None and supplied_session is None:
+        session_ok = True
+    elif isinstance(expected_session, str) and isinstance(supplied_session, str):
+        session_ok = hmac.compare_digest(expected_session, supplied_session)
+    else:
+        session_ok = False
+    if not code or not info or not session_ok:
         raise ValueError('授权会话已失效或不匹配，请重新获取授权链接')
     proxy_id = data.get('proxy_id', '')
     px = s.proxies.get_proxy(proxy_id) if proxy_id else None

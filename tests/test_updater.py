@@ -57,7 +57,7 @@ def test_verified_archive_requires_matching_version_and_returns_file_checksums(t
 
 def test_actual_public_source_layout_is_accepted_including_systemd_example(tmp_path):
     root=Path(__file__).parents[1];archive=tmp_path/'actual-public-source.zip'
-    folders=['static','docs','examples','tests','tools','systemd','.github']
+    folders=['static','docs','examples','tests','tools','systemd','.github','platform_support','packaging']
     files=[p for p in root.iterdir() if p.is_file() and p.suffix not in {'.zip','.gz'}]
     files+=[p for folder in folders for p in (root/folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts]
     with zipfile.ZipFile(archive,'w') as package:
