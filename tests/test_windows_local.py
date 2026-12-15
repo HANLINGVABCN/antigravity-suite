@@ -344,8 +344,10 @@ def test_overlay_prefs_persistence_and_truncation(tmp_path):
 
 def test_portal_button_labels_distinguish_selected_stopped_and_local_running():
     portal_js = (Path(__file__).parents[1] / 'static' / 'portal.js').read_text(encoding='utf-8')
-    assert "isLocalDesktop ? '运行中' : '进入'" in portal_js
-    assert ": isCur ? '启动' : '切换并启动'" in portal_js
+    assert 'isLocalDesktop' not in portal_js
+    assert 'data-running-id="${p.id}" disabled>运行中</button>' in portal_js
+    assert 'data-launch-id="${p.id}" onclick="profileAction(\'${p.id}\')">进入</button>' in portal_js
+    assert "isStarting ? '启动中…' : isCur ? '启动' : '切换并启动'" in portal_js
     assert '已选中 · 已停止' in portal_js
 
 

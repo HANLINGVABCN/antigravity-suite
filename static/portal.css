@@ -258,6 +258,16 @@ main { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); align
     background:linear-gradient(180deg,#7dd3fc,#38bdf8);
     box-shadow:0 3px 12px rgba(56,189,248,.32);
 }
+.btn-running {
+    background:rgba(16,185,129,.16);
+    border-color:rgba(52,211,153,.42);
+    color:#6ee7b7;
+    cursor:default;
+}
+.btn-running:disabled {
+    opacity:1;
+    cursor:default;
+}
 .btn-enter {
     background:linear-gradient(180deg,#34d399,#10b981);
     border-color:rgba(110,231,183,.4);

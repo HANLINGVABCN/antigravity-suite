@@ -527,6 +527,7 @@ def test_ready_profile_button_receives_click_after_pointer_release_without_refre
     state.active=identifier;state.supervisor.process=FakeProcess();state.supervisor.active_port=45000
     state.engine_proxy_url=state.supervisor.current_proxy_url='http://127.0.0.1:49999'
     state.native_runtime_proxy_id=portal['node']['id'];page.evaluate('fetchStatus()')
+    running_btn=page.locator('[data-running-id="'+identifier+'"]');pw.expect(running_btn).to_have_text('运行中');pw.expect(running_btn).to_be_disabled()
     button=page.locator('[data-launch-id="'+identifier+'"]');pw.expect(button).to_have_text('进入')
     # Simulate a status change landing while the pointer is down.
     button.hover();page.mouse.down();state.profiles.get_profile(identifier)['name']='Changed while pressed'

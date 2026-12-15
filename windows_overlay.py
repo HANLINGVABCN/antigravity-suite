@@ -321,25 +321,37 @@ class FloatingOverlay:
                     font=('Microsoft YaHei UI', 8), anchor='w',
                 ).pack(fill='x')
 
-                if is_starting:
-                    btn_text, btn_bg, btn_fg, enabled = '启动中', BG_HOVER, TEXT_SUB, False
-                elif is_ready:
-                    btn_text, btn_bg, btn_fg, enabled = '运行中', '#065f46', '#a7f3d0', False
-                elif is_cur:
-                    btn_text, btn_bg, btn_fg, enabled = '启动', '#0284c7', '#ffffff', not snap['starting_id']
+                if is_ready:
+                    ide_url = self.portal_url.split('/?', 1)[0].rstrip('/') + '/'
+                    tk.Button(
+                        row, text='进入', width=5, relief='flat', bd=0,
+                        bg='#10b981', fg='#042016', activebackground='#34d399', activeforeground='#042016',
+                        font=('Microsoft YaHei UI', 8, 'bold'), cursor='hand2',
+                        command=lambda u=ide_url: open_portal_window(u, self.data_dir, title_hint=None),
+                    ).pack(side='right', padx=(4, 0))
+                    tk.Button(
+                        row, text='运行中', width=6, relief='flat', bd=0,
+                        bg='#065f46', fg='#a7f3d0', disabledforeground='#a7f3d0',
+                        font=('Microsoft YaHei UI', 8, 'bold'), cursor='arrow', state='disabled',
+                    ).pack(side='right', padx=(6, 0))
                 else:
-                    btn_text, btn_bg, btn_fg, enabled = '切换', '#2563eb', '#ffffff', not snap['starting_id']
+                    if is_starting:
+                        btn_text, btn_bg, btn_fg, enabled = '启动中', BG_HOVER, TEXT_SUB, False
+                    elif is_cur:
+                        btn_text, btn_bg, btn_fg, enabled = '启动', '#0284c7', '#ffffff', not snap['starting_id']
+                    else:
+                        btn_text, btn_bg, btn_fg, enabled = '切换', '#2563eb', '#ffffff', not snap['starting_id']
 
-                btn = tk.Button(
-                    row, text=btn_text, width=6, relief='flat', bd=0,
-                    bg=btn_bg, fg=btn_fg, activebackground='#0369a1', activeforeground='#ffffff',
-                    disabledforeground=btn_fg,
-                    font=('Microsoft YaHei UI', 8, 'bold'),
-                    cursor='hand2' if enabled else 'arrow',
-                    state='normal' if enabled else 'disabled',
-                    command=lambda target=pid: self._dispatch_switch(target),
-                )
-                btn.pack(side='right', padx=(6, 0))
+                    btn = tk.Button(
+                        row, text=btn_text, width=6, relief='flat', bd=0,
+                        bg=btn_bg, fg=btn_fg, activebackground='#0369a1', activeforeground='#ffffff',
+                        disabledforeground=btn_fg,
+                        font=('Microsoft YaHei UI', 8, 'bold'),
+                        cursor='hand2' if enabled else 'arrow',
+                        state='normal' if enabled else 'disabled',
+                        command=lambda target=pid: self._dispatch_switch(target),
+                    )
+                    btn.pack(side='right', padx=(6, 0))
 
         self.toggle_engine_btn.config(
             text='停止反重力' if snap['running'] else '启动反重力',

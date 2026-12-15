@@ -227,12 +227,15 @@ let currentStatus = null;
                     const isCur = currentStatus.active_profile?.id === p.id;
                     const isStarting = currentStatus.starting_profile_id === p.id || localStartingId === p.id;
                     const ready = isCur && currentStatus.antigravity_ready && !isStarting;
-                    const isLocalDesktop = Boolean(currentStatus.local_mode || currentStatus.platform === 'windows');
                     const detecting = currentStatus.diagnostics?.[p.id]?.status === 'checking';
                     const isDef = currentStatus.default_profile_id === p.id;
                     const boundProxy = (currentStatus.proxies || []).find(px => px.id === p.proxy_id);
-                    const launchLabel = isStarting ? '启动中…' : ready ? (isLocalDesktop ? '运行中' : '进入') : isCur ? '启动' : '切换并启动';
-                    const launchDisabled = isStarting || (currentStatus.starting_profile_id && !ready) || (ready && isLocalDesktop);
+                    const launchLabel = isStarting ? '启动中…' : isCur ? '启动' : '切换并启动';
+                    const launchDisabled = isStarting || Boolean(currentStatus.starting_profile_id);
+                    const primaryActions = ready
+                        ? `<button class="btn btn-running" data-running-id="${p.id}" disabled>运行中</button>
+                            <button class="btn btn-enter" data-launch-id="${p.id}" onclick="profileAction('${p.id}')">进入</button>`
+                        : `<button class="btn btn-primary" data-launch-id="${p.id}" onclick="profileAction('${p.id}')" ${launchDisabled ? 'disabled' : ''}>${launchLabel}</button>`;
                     const statePill = isCur
                         ? (currentStatus.antigravity_ready
                             ? '<span class="pill pill-running">● 当前运行</span>'
@@ -258,7 +261,7 @@ let currentStatus = null;
                         </div>
                         ${diagnosticMarkup(p)}
                         <div class="card-actions">
-                            <button class="btn ${ready ? 'btn-enter' : 'btn-primary'}" data-launch-id="${p.id}" onclick="profileAction('${p.id}')" ${launchDisabled ? 'disabled' : ''}>${launchLabel}</button>
+                            ${primaryActions}
                             <button class="btn btn-secondary" onclick="detectProfile('${p.id}')" ${detecting ? 'disabled' : ''}>${detecting ? '检测中…' : '检测'}</button>
                             <button class="btn btn-secondary" onclick="openEditModal('${p.id}')">📝 详情与编辑</button>
                             <button class="btn btn-secondary" onclick="toggleDefault('${p.id}')">${isDef ? '取消默认' : '⭐️ 设为开机默认'}</button>
@@ -615,7 +618,6 @@ let currentStatus = null;
 
         function profileAction(id) {
             if (currentStatus.active_profile?.id === id && currentStatus.antigravity_ready && !currentStatus.starting_profile_id) {
-                if (currentStatus.local_mode || currentStatus.platform === 'windows') return;
                 window.location.href = "/";
                 return;
             }
