@@ -124,8 +124,7 @@ class NativeRuntime:
         key=(native['id'],token.get('full_fingerprint') if token else None)
         ignored=self._ignored_login
         if ignored:
-            same=token and ignored['native_id']==native['id'] and (ignored['fingerprint']==token['fingerprint'] or
-                (token['email'] and ignored.get('email','').lower()==token['email'].lower()))
+            same=token and ignored['native_id']==native['id'] and ignored.get('fingerprint')==token['fingerprint']
             if same:return None
             self._ignored_login=None;self.ignore_file.unlink(missing_ok=True)
         if not force and self._login_observation!=key:

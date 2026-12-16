@@ -235,8 +235,8 @@ class SuiteState:
                     if was_running:await asyncio.to_thread(self.supervisor.start_antigravity,self.engine_proxy_url)
                 finally:self.busy=False;self.supervisor.is_restarting=False
 
-    async def sync_native_login(self, force=False):
-        if not self.discovery_enabled or self.updater.busy() or self.service_restart.busy():return
+    async def sync_native_login(self, force=False, allow_manual=False):
+        if (not self.discovery_enabled and not allow_manual) or self.updater.busy() or self.service_restart.busy():return
         observed=self.profiles.native_runtime.observe_login(force,self.sessions.state.get('working'))
         if not observed:return
         native=observed['native'];token=observed['token']
@@ -304,6 +304,60 @@ class SuiteState:
         self.native_requires_restart=running and (profile.get('proxy_id') or None)!=self.native_runtime_proxy_id
         self.persist()
         if running and not self.native_requires_restart and not self.busy:self.request_detection(profile['id'])
+
+    async def capture_native_login(self):
+        """Explicitly extract the currently logged-in native Antigravity account into project profiles."""
+        if self.updater.busy() or self.service_restart.busy():
+            raise ValueError('项目正在更新或后台正在重启，请稍后重试')
+        if self.installer.task and not self.installer.task.done():
+            raise ValueError('反重力本体操作中，请等待完成')
+        async with self.lock:
+            await self.ensure_switch_allowed()
+            if self.sessions.in_progress():
+                raise ValueError('当前正在登录流程中，请先完成或取消后再提取')
+            native=self.session_ops.runtime()
+            if not native and self.discovery_enabled:
+                from discovery import discover
+                found=await asyncio.to_thread(discover,self.cfg)
+                self.discovered=found
+                if found['binary']:
+                    changed=self.cfg.get('installation_directory')!=str(Path(found['binary']).parent) or self.cfg.get('antigravity_bin')!=found['binary']
+                    self.cfg['installation_directory']=str(Path(found['binary']).parent)
+                    self.cfg['antigravity_bin']=found['binary'];self.supervisor.antigravity_bin=found['binary']
+                    if changed:self.persist()
+                self.profiles.native_runtime.refresh_installations(found['configurations'])
+                native=self.session_ops.runtime()
+            if not native:
+                raise ValueError('未检测到本机反重力运行环境，请先安装并登录反重力')
+            try:await asyncio.to_thread(self.profiles.cli_credentials.ensure,native)
+            except (OSError,ValueError):pass
+            token=await asyncio.to_thread(self.profiles.installed_token_for_home,native['native_home'])
+            if not token:
+                raise ValueError('当前本机反重力未登录，请先在反重力中完成登录后再提取')
+            before_ids={p['id'] for p in self.profiles.list_profiles()}
+            self.profiles.native_runtime.clear_ignored_login()
+            self.profiles.native_runtime._login_observation=None
+            await self.sync_native_login(force=True,allow_manual=True)
+            captured=self.profiles.get_profile(self.active)
+            if not captured:
+                raise ValueError('未能提取当前本机登录，请确认反重力登录状态后重试')
+            saved=self.profiles.saved_token_metadata(captured['id'])
+            if not saved or not any(item.get('full_fingerprint')==token.get('full_fingerprint') for item in saved):
+                await asyncio.to_thread(self.profiles.capture_installed_account,captured,native,token)
+                self.sessions.renewed(captured['id'],token)
+            created=captured['id'] not in before_ids
+            label=token.get('email') or captured.get('name') or captured['id']
+            return dict(
+                profile=captured,
+                created=created,
+                action='created' if created else 'synced',
+                email=token.get('email') or '',
+                message=(
+                    f'已提取当前本机登录（{label}）并保存到项目配置'
+                    if created
+                    else f'当前本机登录（{label}）已在项目配置中，已同步最新凭据并设为当前选中'
+                ),
+            )
     def prune_imports(self):
         now=time.time()
         for token,item in list(self.pending_imports.items()):
@@ -745,13 +799,18 @@ async def api(request):
             async with s.lock:
                 await s.sync_native_login(force=True)
                 if s.active==p_id: await s.stop_and_save(); s.active=None
+                if s.loaded==p_id: s.loaded=None
                 await asyncio.to_thread(s.profiles.delete_profile,p_id)
+                s.sessions.profile_deleted(p_id)
                 if s.quotas.pop(p_id,None) is not None:
                     from quota_service import save_quota_cache
                     save_quota_cache(s.data,s.quotas)
                 if s.cfg.get('default_profile_id')==p_id: s.cfg['default_profile_id']=None
                 s.persist()
             return ok()
+    if path=='profiles/capture-native' and method=='POST':
+        result=await s.capture_native_login()
+        return ok(**result)
     if path=='profiles/switch' and method=='POST':
         s.request_start(d.get('profile_id'))
         return web.json_response(dict(ok=True,status='starting',profile_id=d.get('profile_id')),status=202)
@@ -1012,6 +1071,10 @@ async def api(request):
         return ok(installed=installed,usable=installed,button_label='卸载反重力' if installed else '安装反重力',binary_path=s.discovered['binary'] if s.discovery_enabled else str(file),
             installations=s.discovered['installations'],size_mb=round(file.stat().st_size/1024/1024,1) if file.exists() else 0,running=bool(proc and proc.poll() is None),active_port=s.supervisor.active_port,install_state=s.installer.state,managed=s.installer.managed_directory() in file.resolve().parents)
     if path=='system/discover' and method=='POST':
+        if d.get('clear_ignore') or d.get('capture'):
+            async with s.lock:
+                s.profiles.native_runtime.clear_ignored_login()
+                s.profiles.native_runtime._login_observation=None
         await s.refresh_existing()
         return ok(discovered=s.discovered)
     if path=='system/auth-status' and method=='GET':

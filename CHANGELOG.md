@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.3 — 2026-12-17
+
+- **修复删除配置后同邮箱重新登录无法自动扫入，并新增「🔄 提取当前登录」一键保存功能**（Windows 本地版与 Linux 端统一生效）：
+  - [native_runtime.py](native_runtime.py)：收窄 `observe_login()` 的删除忽略规则，仅忽略与被删档案完全相同的旧 `refresh_token` 指纹，不再按邮箱一刀切拦截；删除配置后重新登录同一邮箱拿到新凭据时可立即自动扫入项目配置。
+  - [server.py](server.py)、[portal.html](static/portal.html)、[portal.js](static/portal.js)：新增后端接口 `POST /__suite/api/profiles/capture-native` 与大厅顶栏按钮「🔄 提取当前登录」，点击后立即清除内存与磁盘上的登录忽略标记，从当前本机 Antigravity 登录环境（Windows 凭据管理器 / Linux token 文件）把正在登录的账号凭据提取并保存到项目配置（已存在的同指纹账号则自动同步最新凭据而不重复建卡）。
+  - [login_sessions.py](login_sessions.py) 与 [server.py](server.py)：删除当前激活配置时同步清理 `s.loaded` 及 `login-session-state.json` 中残留的已删 `profile_id` 引用。
+
 ## 0.13.2 — 2026-12-15
 
 - **修复 Windows 本地版点击「进入」按钮把控制大厅跳成网页版反重力的问题**：

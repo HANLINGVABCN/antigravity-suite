@@ -178,6 +178,22 @@ let currentStatus = null;
             await fetch("/__suite/api/profiles/warmup", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({all:true,group:'all',force:false})});
             await fetchStatus();
         }
+        async function captureNativeLogin() {
+            const btn = document.getElementById("btn-capture-native");
+            if (btn) { btn.disabled = true; btn.textContent = "提取中…"; }
+            try {
+                const res = await fetch("/__suite/api/profiles/capture-native", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: "{}"
+                });
+                const data = await res.json();
+                await fetchStatus();
+                if (data.message) showTransferStatus(data.message);
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = "🔄 提取当前登录"; }
+            }
+        }
 
         function escapeHtml(value) {
             const element = document.createElement("span");
