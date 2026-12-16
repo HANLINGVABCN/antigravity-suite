@@ -44,8 +44,9 @@
                 <div class="panel-title">
                     <span>👤</span> Google 账号配置档案 (Profiles)
                 </div>
-                <div style="display:flex; gap:8px;">
+                <div style="display:flex; flex-wrap:wrap; gap:8px;">
                     <button class="btn btn-primary" onclick="openOAuthModal()">+ 登录 Google 账号</button>
+                    <button class="btn btn-secondary" id="btn-capture-native" onclick="captureNativeLogin()" title="立即扫描并提取本机反重力当前已登录的账号凭据保存到项目配置">🔄 提取当前登录</button>
                     <button class="btn btn-secondary" id="btn-refresh-all-quotas" onclick="refreshAllQuotas()">📊 刷新全部额度</button>
                     <button class="btn btn-warmup" id="btn-warmup-all" onclick="warmupAllProfiles()" title="仅对尚未开始计时的 5H 周期发送 1 个极少 Token 请求以提前启动周期（严格走各账号绑定代理）">🔥 一键预热</button>
                     <button class="btn btn-secondary" onclick="openCreateModal()">+ 空配置</button>

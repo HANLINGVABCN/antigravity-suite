@@ -74,6 +74,20 @@ class LoginSessions:
         self.state.update(profile_id=profile_id,credential=token['fingerprint'],full=token.get('full_fingerprint'))
         self.save()
 
+    def profile_deleted(self, profile_id):
+        changed=False
+        if self.state.get('profile_id')==profile_id:
+            self.state.update(profile_id=None,credential=None,full=None)
+            changed=True
+        completed=self.state.get('completed')
+        if isinstance(completed,dict):
+            stale=[key for key,value in completed.items() if value==profile_id]
+            for key in stale:
+                del completed[key]
+                changed=True
+        if changed:
+            self.save()
+
     def status(self):
         return dict(waiting_for_login=self.state['waiting'],login_in_progress=self.in_progress())
 

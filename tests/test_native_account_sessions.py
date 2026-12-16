@@ -152,3 +152,88 @@ def test_deleting_a_card_does_not_recreate_it_from_unchanged_native_login(tmp_pa
         await state.sync_native_login(force=True)
         assert len(state.profiles.list_profiles())==1 and state.profiles.list_profiles()[0]['email']=='b@example.invalid'
     asyncio.run(scenario())
+
+
+def test_deleting_a_card_then_relogging_same_email_with_new_token_auto_captures(tmp_path):
+    async def scenario():
+        state,a,home=setup(tmp_path)
+        state.profiles.delete_profile(a['id']);state.active=state.loaded=None
+        # Unchanged old refresh token remains ignored so deleted card does not bounce back.
+        await state.sync_native_login(force=True)
+        assert state.profiles.list_profiles()==[]
+        assert state.profiles.native_runtime.ignore_file.is_file()
+        # Re-logging into the SAME email issues a new refresh token -> must auto-capture!
+        atomic_json(
+            home/'.gemini/jetski-standalone-oauth-token',
+            dict(token=dict(refresh_token='fresh-A-after-relogin'),id_token_email='a@example.invalid'),
+        )
+        await state.sync_native_login(force=True)
+        profiles=state.profiles.list_profiles()
+        assert len(profiles)==1 and profiles[0]['email']=='a@example.invalid'
+        assert state.active==profiles[0]['id']
+        assert not state.profiles.native_runtime.ignore_file.exists()
+    asyncio.run(scenario())
+
+
+def test_capture_native_login_overrides_ignore_and_saves_deleted_account_without_duplicates(tmp_path):
+    async def scenario():
+        state,a,home=setup(tmp_path)
+        state.profiles.delete_profile(a['id']);state.active=state.loaded=None
+        state.sessions.profile_deleted(a['id'])
+        assert state.profiles.native_runtime.ignore_file.is_file()
+        # Even with the exact same unchanged token, explicit capture must override ignore and save it.
+        first=await state.capture_native_login()
+        assert first['created'] is True and first['action']=='created'
+        assert first['email']=='a@example.invalid'
+        profiles=state.profiles.list_profiles()
+        assert len(profiles)==1 and state.active==profiles[0]['id']
+        saved_file=state.profiles.profile_dir(profiles[0]['id'])/'store/jetski-standalone-oauth-token'
+        assert saved_file.is_file()
+        assert json.loads(saved_file.read_text(encoding='utf-8'))['token']['refresh_token']=='saved-A'
+        assert not state.profiles.native_runtime.ignore_file.exists()
+        # Calling capture a second time must sync without creating a duplicate card.
+        second=await state.capture_native_login()
+        assert second['created'] is False and second['action']=='synced'
+        assert len(state.profiles.list_profiles())==1 and second['profile']['id']==profiles[0]['id']
+    asyncio.run(scenario())
+
+
+def test_capture_native_login_rejects_when_not_logged_in(tmp_path):
+    async def scenario():
+        state,a,home=setup(tmp_path)
+        (home/'.gemini/jetski-standalone-oauth-token').unlink()
+        with pytest.raises(ValueError,match='未登录'):
+            await state.capture_native_login()
+    asyncio.run(scenario())
+
+
+def test_capture_native_http_endpoint_and_delete_clears_session_state(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+    async def scenario():
+        data=tmp_path/'data';home=tmp_path/'native';(home/'.config/Antigravity').mkdir(parents=True)
+        cfg=config(data);cfg['discover_existing']=True;cfg['local_mode']=True;cfg['listen_host']='127.0.0.1'
+        supervisor=FakeSupervisor();supervisor.process=FakeProcess();supervisor.active_port=45000
+        app=create_app(cfg,supervisor=supervisor);state=app['state'];manager=state.profiles
+        spec=dict(home=str(home),config_dir=str(home/'.config/Antigravity'),uid=os.getuid() if hasattr(os,'getuid') else 0,
+                  binary='/opt/antigravity/antigravity',display=':1',session_env={},available=True)
+        manager.native_runtime.refresh_installations([spec])
+        a=manager.create_profile('原配置','node-A','a@example.invalid')
+        token=dict(token=dict(refresh_token='saved-A'),id_token_email='a@example.invalid')
+        atomic_json(manager.profile_dir(a['id'])/'store/jetski-standalone-oauth-token',token)
+        atomic_json(home/'.gemini/jetski-standalone-oauth-token',token)
+        manager.native_runtime.associate(a['id'],manager.native_runtime.installations[0]);manager.bind_home(a['id'])
+        state.active=state.loaded=a['id'];state.sessions.renewed(a['id'],manager.installed_token_for_home(home))
+        state.request_detection=lambda identifier:None
+        state.discovery_enabled=False
+        async with TestClient(TestServer(app)) as client:
+            res=await client.delete(f'/__suite/api/profiles?id={a["id"]}')
+            assert res.status==200
+            assert state.active is None and state.loaded is None
+            assert state.sessions.state.get('profile_id') is None
+            assert state.profiles.native_runtime.ignore_file.is_file()
+            cap=await client.post('/__suite/api/profiles/capture-native',json={})
+            assert cap.status==200
+            payload=await cap.json()
+            assert payload['ok'] is True and payload['created'] is True and payload['email']=='a@example.invalid'
+            assert len(state.profiles.list_profiles())==1 and state.active==payload['profile']['id']
+    asyncio.run(scenario())
