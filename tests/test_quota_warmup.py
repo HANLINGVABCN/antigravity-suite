@@ -224,3 +224,65 @@ def test_find_antigravity_shortcuts_uses_single_batch_reader_on_windows(tmp_path
     matches = win_shortcuts.find_antigravity_shortcuts(search_dirs=[tmp_path])
     assert batch_calls == [3]
     assert len(matches) == 1 and matches[0][0] == ag
+
+
+def test_parse_quota_payload_prefers_api_key_over_internal_enum_and_avoids_uberproxy_403_alarm(monkeypatch):
+    # Real fetchAvailableModels maps API model key -> internal MODEL_PLACEHOLDER_* / MODEL_GOOGLE_* enum.
+    models_json = {
+        'agentModelSorts': [{
+            'displayName': 'Recommended',
+            'groups': [{'modelIds': ['gemini-4-carbon-low', 'gemini-4-neon-high', 'claude-sonnet-5-5-low', 'claude-opus-5-5-low']}],
+        }],
+        'models': {
+            'gemini-2.5-flash-lite': {'model': 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE', 'displayName': 'Gemini 3.5 Flash Lite', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
+            'gemini-3.5-flash-lite': {'model': 'MODEL_PLACEHOLDER_M198', 'displayName': 'Gemini 3.5 Flash Lite', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
+            'gemini-4-carbon-low': {'model': 'MODEL_PLACEHOLDER_M438', 'displayName': 'Gemini 4 Carbon (Low)', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
+            'claude-opus-5-5-low': {'model': 'MODEL_PLACEHOLDER_M400', 'displayName': 'Claude Opus 5.5 (Low)', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
+            'claude-sonnet-5-5-low': {'model': 'MODEL_PLACEHOLDER_M403', 'displayName': 'Claude Sonnet 5.5 (Low)', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
+        },
+    }
+    parsed = quota_service.parse_quota_payload({}, models_json, tier='PRO', project_id='aicode-consumers')
+    # Must NEVER pick internal protobuf enums like MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE or MODEL_PLACEHOLDER_M400.
+    assert not parsed['warmup_models']['gemini'].startswith('MODEL_')
+    assert parsed['warmup_models']['claude'] == 'claude-sonnet-5-5-low'
+    assert parsed['warmup_models']['gemini'] in ('gemini-3.5-flash-lite', 'gemini-4-carbon-low')
+    assert all(not mid.startswith('MODEL_') for mids in parsed['warmup_candidates'].values() for mid in mids)
+
+    # ÜberProxy HTML 403 must never be reported as account banned or security verification.
+    class FakeResp:
+        def __init__(self, status, text):
+            self.status = status
+            self._text = text
+        async def text(self):
+            return self._text
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+
+    class FakeClient:
+        def __init__(self, responses):
+            self._responses = list(responses)
+        def post(self, url, **kwargs):
+            return self._responses.pop(0)
+
+    async def run_checks():
+        html_403 = '<!DOCTYPE html><html><head><title>&Uuml;berProxy: Error 403</title></head></html>'
+        res_uber = await quota_service._send_single_warmup(
+            FakeClient([FakeResp(403, html_403)]), None, 'at', 'ua', 'aicode-consumers', 'gemini-4-carbon-low', 'u@gmail.com'
+        )
+        assert res_uber['ok'] is False and res_uber['status'] == 403
+        assert '账号受限' not in res_uber['message']
+        assert '安全验证' not in res_uber['message']
+        assert '并非账号封禁' in res_uber['message']
+
+        # Real 404 returns immediately without falling back to UberProxy sandbox.
+        res_404 = await quota_service._send_single_warmup(
+            FakeClient([FakeResp(404, '{"error":{"code":404,"message":"Requested entity was not found."}}')]),
+            None, 'at', 'ua', 'aicode-consumers', 'bad-model', 'u@gmail.com'
+        )
+        assert res_404['ok'] is False and res_404['status'] == 404
+        assert '404' in res_404['message']
+
+    asyncio.run(run_checks())
+

@@ -473,14 +473,33 @@
     }
 
     async function triggerSwitch(profileId, label) {
+        let clearThirdParty = false;
+        if (profileId) {
+            try {
+                const st = await (await suiteFetch("/__suite/api/status")).json();
+                const tp = st?.third_party_config;
+                if (tp?.active) {
+                    const detail = [
+                        "检测到当前 Antigravity 启用了外部第三方中转模型配置。",
+                        tp.url ? ("中转地址：" + tp.url) : "",
+                        "如果不退出该配置，切换官方账号后仍会继续使用第三方模型。",
+                        "点击“确定”将先完整备份第三方配置到：" + (tp.backup_dir || "(数据目录)/third-party-backups") + "，再退出第三方配置并切换启动；点击“取消”将放弃本次切换。"
+                    ].filter(Boolean).join("\n");
+                    if (!confirm(detail)) return;
+                    clearThirdParty = true;
+                }
+            } catch {}
+        }
         closeDrawer();
         mask.classList.add("active");
         document.getElementById("ag-mask-title").textContent = `正在切换至 [${label}]...`;
-        document.getElementById("ag-mask-desc").textContent = "正在同步凭据、切换出站代理并拉起新引擎...";
+        document.getElementById("ag-mask-desc").textContent = clearThirdParty
+            ? "正在备份并退出第三方配置、同步凭据与代理并拉起新引擎..."
+            : "正在同步凭据、切换出站代理并拉起新引擎...";
 
         try {
             const url = profileId ? "/__suite/api/profiles/switch" : "/__suite/api/system/restart";
-            const body = profileId ? JSON.stringify({ profile_id: profileId }) : null;
+            const body = profileId ? JSON.stringify({ profile_id: profileId, clear_third_party_config: clearThirdParty }) : null;
             await suiteFetch(url, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },

@@ -305,6 +305,12 @@ let currentStatus = null;
                 ipPill.textContent = `🌐 出口: 本机直连`;
             }
 
+            const tpBackup = currentStatus.third_party_config?.last_backup;
+            if (tpBackup?.path && Number(tpBackup.at || 0) > lastSeenThirdPartyBackupAt) {
+                lastSeenThirdPartyBackupAt = Number(tpBackup.at || 0);
+                showTransferStatus("已退出第三方配置并备份至：" + tpBackup.path);
+            }
+
             // Local Windows mode UI adaptation (hide remote-only logout button when passwordless local mode is active)
             const logoutBtn = document.querySelector('button[onclick="logout()"]');
             if (logoutBtn) logoutBtn.hidden = Boolean(currentStatus.local_mode);
@@ -581,6 +587,7 @@ let currentStatus = null;
             document.getElementById("settings-new").value = "";
             document.getElementById("mfa-current-code").value = "";
             document.getElementById("external-import-json").value = "";
+            pendingThirdPartySwitchId = null;
             resetOAuthModalState();
             PortalUI.closeAll();
             resetProxyModalState();
@@ -732,17 +739,78 @@ let currentStatus = null;
             }
             return switchProfile(id);
         }
-        async function switchProfile(id) {
-            if (!coreStatus?.installed) { openCoreInstallModal(); return; }
+        let pendingThirdPartySwitchId = null;
+        let lastSeenThirdPartyBackupAt = 0;
+        function renderThirdPartyConfirmModal(tp) {
+            const summary = document.getElementById("tp-config-summary");
+            const backupDirEl = document.getElementById("tp-backup-dir");
+            if (summary) {
+                const lines = [];
+                if (tp?.url) lines.push(`<div><b>中转地址：</b>${escapeHtml(tp.url)}</div>`);
+                if (tp?.wire_protocol) lines.push(`<div><b>协议类型：</b>${escapeHtml(tp.wire_protocol)}</div>`);
+                if (tp?.default_model) lines.push(`<div><b>默认模型：</b>${escapeHtml(tp.default_model)}</div>`);
+                if (Array.isArray(tp?.models) && tp.models.length) {
+                    const extra = tp.model_count > tp.models.length ? ` 等 ${tp.model_count} 个` : '';
+                    lines.push(`<div><b>配置模型：</b>${escapeHtml(tp.models.join('、'))}${extra}</div>`);
+                }
+                if (tp?.config_path) lines.push(`<div><b>当前配置：</b>${escapeHtml(tp.config_path)}</div>`);
+                summary.innerHTML = lines.join("") || "<div>检测到第三方 gateway 配置已启用。</div>";
+            }
+            if (backupDirEl) backupDirEl.textContent = tp?.backup_dir || "(数据目录)/third-party-backups";
+        }
+        function cancelThirdPartySwitch() {
+            pendingThirdPartySwitchId = null;
+            PortalUI.close("modal-third-party-confirm");
+        }
+        async function confirmThirdPartySwitch(clearThirdParty) {
+            const id = pendingThirdPartySwitchId;
+            pendingThirdPartySwitchId = null;
+            PortalUI.close("modal-third-party-confirm");
+            if (!id) return;
+            await executeProfileSwitch(id, Boolean(clearThirdParty));
+        }
+        async function executeProfileSwitch(id, clearThirdParty = false) {
             localStartingId = id; renderUI();
+            const prevBackupAt = Number(currentStatus?.third_party_config?.last_backup?.at || 0);
             try {
-                await fetch("/__suite/api/profiles/switch", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({profile_id:id})});
+                await fetch("/__suite/api/profiles/switch", {
+                    method:"POST",
+                    headers:{"Content-Type":"application/json"},
+                    body:JSON.stringify({profile_id:id, clear_third_party_config:Boolean(clearThirdParty)})
+                });
                 localStartingId = null;
                 await fetchStatus();
+                if (clearThirdParty) {
+                    const bk = currentStatus?.third_party_config?.last_backup;
+                    if (bk?.path && Number(bk.at || 0) > prevBackupAt) {
+                        lastSeenThirdPartyBackupAt = Number(bk.at || 0);
+                        showTransferStatus("已退出第三方配置并备份至：" + bk.path);
+                    } else {
+                        const dir = currentStatus?.third_party_config?.backup_dir || "";
+                        showTransferStatus(dir ? ("正在退出第三方配置并备份至：" + dir) : "正在退出第三方配置并切换启动…");
+                    }
+                }
             } catch (error) {
                 localStartingId = null; await fetchStatus();
                 alert("可能是启动任务未提交或网络异常：" + error.message);
             }
+        }
+        async function switchProfile(id) {
+            if (!coreStatus?.installed) { openCoreInstallModal(); return; }
+            let latest = currentStatus;
+            try {
+                const res = await fetch("/__suite/api/status");
+                latest = await res.json();
+                currentStatus = latest;
+            } catch {}
+            const tp = latest?.third_party_config;
+            if (tp?.active) {
+                pendingThirdPartySwitchId = id;
+                renderThirdPartyConfirmModal(tp);
+                PortalUI.open("modal-third-party-confirm");
+                return;
+            }
+            return executeProfileSwitch(id, false);
         }
 
         async function openCoreInstallModal() {

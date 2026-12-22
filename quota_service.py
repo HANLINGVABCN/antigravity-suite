@@ -45,12 +45,11 @@ AVAILABLE_MODELS_ENDPOINTS = (
 )
 WARMUP_BASE_URLS = (
     'https://daily-cloudcode-pa.googleapis.com/v1internal',
-    'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal',
 )
 
 FALLBACK_WARMUP_MODELS = {
-    'gemini': 'gemini-3.8-flash-low',
-    'claude': 'claude-sonnet-4-6',
+    'gemini': 'gemini-4-carbon-low',
+    'claude': 'claude-sonnet-5-5-low',
 }
 
 _CHANGELIST_RE = re.compile(rb'changelist\s+(\d{7,12})')
@@ -202,6 +201,41 @@ def _extract_project_id(value):
     return None
 
 
+def _is_uberproxy_or_html(body_text):
+    low = str(body_text or '').strip().lower()
+    return (
+        'uberproxy' in low
+        or '&uuml;berproxy' in low
+        or low.startswith('<!doctype html')
+        or low.startswith('<html')
+    )
+
+
+def _extract_upstream_error_message(body_text):
+    raw = str(body_text or '').strip()
+    if not raw or _is_uberproxy_or_html(raw):
+        return ''
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            err = obj.get('error')
+            if isinstance(err, dict):
+                msg = str(err.get('message') or err.get('status') or '').strip()
+                if msg:
+                    return msg[:160]
+            msg = str(obj.get('message') or '').strip()
+            if msg:
+                return msg[:160]
+    except ValueError:
+        pass
+    return raw[:160]
+
+
+def _is_internal_model_enum(model_id):
+    text = str(model_id or '').strip()
+    return text.startswith('MODEL_PLACEHOLDER_') or text.startswith('MODEL_GOOGLE_') or text.startswith('MODEL_')
+
+
 def _is_validation_challenge(body_text):
     low = str(body_text or '').lower()
     return any(k in low for k in (
@@ -263,12 +297,12 @@ def _is_retired_or_non_text_model(model_id, info):
     return False
 
 
-def pick_warmup_models(models_list):
-    """Select the lightest live text model per quota group (gemini / claude) for minimal-token warmup."""
+def pick_warmup_candidates(models_list, limit=4):
+    """Rank live text models per quota group (gemini / claude) for minimal-token warmup with fallback."""
     by_group = {}
     for item in models_list or []:
         mid = str(item.get('id') or '').strip()
-        if not mid or _is_retired_or_non_text_model(mid, item):
+        if not mid or _is_retired_or_non_text_model(mid, item) or _is_internal_model_enum(mid):
             continue
         grp = item.get('group') or classify_model_group(mid, item.get('display_name', ''))
         if grp not in ('gemini', 'claude'):
@@ -282,24 +316,35 @@ def pick_warmup_models(models_list):
             is_low = 'low' in low
             is_lite = 'lite' in low
             is_flash = 'flash' in low
+            is_legacy_25 = low.startswith('gemini-2.5-')
+            is_orchestrator = 'orchestrator' in low or 'sonar' in low
+            is_in_sort = bool(m.get('in_agent_sorts'))
             is_rec = bool(m.get('recommended'))
-            # Prefer lightweight flash models that are officially recommended and share the Gemini quota bucket.
-            return (not is_rec, not is_flash, not (is_low or is_lite), low)
+            # Prefer actively selectable models (in agentModelSorts) and lightweight flash/low/lite variants.
+            return (not is_rec, not is_in_sort, is_orchestrator, is_legacy_25, not is_flash, not (is_low or is_lite), low)
 
-        chosen['gemini'] = sorted(by_group['gemini'], key=_gemini_rank)[0]['id']
+        chosen['gemini'] = [m['id'] for m in sorted(by_group['gemini'], key=_gemini_rank)[:limit]]
 
     if 'claude' in by_group:
         def _claude_rank(m):
             low = m['id'].lower()
             is_haiku = 'haiku' in low
             is_sonnet = 'sonnet' in low
+            is_low = 'low' in low
             is_claude = 'claude' in low
+            is_in_sort = bool(m.get('in_agent_sorts'))
             is_rec = bool(m.get('recommended'))
-            return (not is_rec, not is_claude, not (is_haiku or is_sonnet), low)
+            return (not is_rec, not is_in_sort, not is_claude, not (is_haiku or is_sonnet), not is_low, low)
 
-        chosen['claude'] = sorted(by_group['claude'], key=_claude_rank)[0]['id']
+        chosen['claude'] = [m['id'] for m in sorted(by_group['claude'], key=_claude_rank)[:limit]]
 
     return chosen
+
+
+def pick_warmup_models(models_list):
+    """Select the lightest live text model per quota group (gemini / claude) for minimal-token warmup."""
+    candidates = pick_warmup_candidates(models_list, limit=1)
+    return {grp: ids[0] for grp, ids in candidates.items() if ids}
 
 
 def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', project_id=None):
@@ -323,7 +368,11 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
         for key, info in raw_models.items():
             if not isinstance(info, dict):
                 continue
-            model_id = str(info.get('model') or key or '').strip()
+            # Dict key is the real API model ID (e.g. 'gemini-3.5-flash-lite', 'claude-sonnet-5-5-low');
+            # info['model'] is often an internal protobuf enum ('MODEL_PLACEHOLDER_Mxxx') that returns 404.
+            key_id = str(key or '').strip()
+            info_model = str(info.get('model') or '').strip()
+            model_id = key_id if (key_id and not _is_internal_model_enum(key_id)) else (info_model or key_id)
             if not model_id or _is_retired_or_non_text_model(model_id, info):
                 continue
             qinfo = info.get('quotaInfo') if isinstance(info.get('quotaInfo'), dict) else {}
@@ -333,7 +382,8 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
                 pct = max(0, min(100, int(round(float(frac) * 100.0))))
             elif qinfo.get('resetTime'):
                 pct = 0
-            rec = bool(info.get('recommended')) or (model_id.lower() in official_ids) or (key.lower() in official_ids)
+            in_sort = (model_id.lower() in official_ids) or (key_id.lower() in official_ids)
+            rec = bool(info.get('recommended')) or in_sort
             if official_ids and not rec:
                 continue
             display_name = str(info.get('displayName') or model_id).strip()
@@ -345,6 +395,7 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
                 'percentage': 100 if pct is None else pct,
                 'reset_time': str(qinfo.get('resetTime') or ''),
                 'recommended': rec,
+                'in_agent_sorts': in_sort,
             })
     models.sort(key=lambda m: (0 if m['group'] == 'gemini' else 1 if m['group'] == 'claude' else 2, not m['recommended'], m['id']))
 
@@ -410,7 +461,8 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
     grp_rank = {'gemini': 0, 'claude': 1, 'other': 2}
     buckets.sort(key=lambda b: (grp_rank.get(b['group'], 2), win_rank.get(b['window'], 3), b['id']))
 
-    warmup_models = pick_warmup_models(models)
+    warmup_candidates = pick_warmup_candidates(models)
+    warmup_models = {grp: ids[0] for grp, ids in warmup_candidates.items() if ids}
     return {
         'status': 'ready',
         'tier': normalize_subscription_tier(tier or raw_tier),
@@ -420,6 +472,7 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
         'buckets': buckets,
         'models': models[:24],
         'warmup_models': warmup_models,
+        'warmup_candidates': warmup_candidates,
         'forbidden': False,
         'validation_required': False,
         'error': '',
@@ -535,6 +588,8 @@ async def _post_json_endpoints(client, bridge_url, endpoints, access_token, user
                     except ValueError:
                         return resp.status, {'raw': raw}, ep
                 if resp.status == 403:
+                    if _is_uberproxy_or_html(raw):
+                        continue
                     return 403, raw, ep
                 if resp.status in (429, 500, 502, 503, 504):
                     continue
@@ -604,6 +659,8 @@ async def fetch_profile_quota(state, p_id):
 
     for st_code, payload in ((summary_status, summary_data), (models_status, models_data)):
         if st_code == 403 and isinstance(payload, str):
+            if _is_uberproxy_or_html(payload):
+                continue
             is_val = _is_validation_challenge(payload)
             if is_val or _is_tos_or_banned(payload) or (summary_status != 200 and models_status != 200):
                 return {
@@ -664,6 +721,7 @@ def _build_warmup_envelope(project_id, model_id, email, minimal_thinking=False):
         'request': inner,
         'model': model_id,
         'userAgent': ua_name,
+        'requestType': 'agent',
     }
     if project_id:
         envelope['project'] = project_id
@@ -698,9 +756,19 @@ async def _send_single_warmup(client, bridge_url, access_token, user_agent, proj
                                 return False, resp.status, '目标模型已下线'
                             return True, resp.status, '已触发极少 Token 预热'
                         if resp.status == 400:
-                            return False, 400, body[:300]
+                            detail = _extract_upstream_error_message(body)
+                            return False, 400, (detail or body[:200])
+                        if resp.status == 404:
+                            return False, 404, f'模型 {model_id} 不可用或已下线（404）'
                         if resp.status == 403:
-                            return False, 403, '账号受限或需安全验证（403）'
+                            if _is_uberproxy_or_html(body):
+                                return False, 403, '预热端点不可达（上游网关返回 403，并非账号封禁）'
+                            if _is_validation_challenge(body):
+                                return False, 403, '账号触发 Google 安全验证（403）'
+                            if _is_tos_or_banned(body):
+                                return False, 403, '账号受限或无权访问（403）'
+                            detail = _extract_upstream_error_message(body)
+                            return False, 403, (f'模型 {model_id} 请求被拒（403：{detail}）' if detail else f'模型 {model_id} 请求被拒（403）')
                         if resp.status in (429, 500, 502, 503, 504):
                             continue
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
@@ -735,14 +803,31 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
         if not probe.get('ok'):
             raise ValueError('绑定的代理节点不可用，已阻止预热请求避免改走直连')
 
-    # Ensure we have fresh model list & project_id so we never hit a retired model.
+    # Ensure we have fresh model list & project_id so we never hit a retired or stale internal-enum model.
     cached = state.quotas.get(p_id) if isinstance(getattr(state, 'quotas', None), dict) else None
-    if not cached or cached.get('status') != 'ready' or (time.time() - float(cached.get('fetched_at') or 0)) > 300:
+    cached_warmup = dict((cached or {}).get('warmup_models') or {})
+    has_stale_enum = any(_is_internal_model_enum(mid) for mid in cached_warmup.values())
+    if (
+        not cached
+        or cached.get('status') != 'ready'
+        or has_stale_enum
+        or (time.time() - float(cached.get('fetched_at') or 0)) > 300
+    ):
         cached = await fetch_profile_quota(state, p_id)
     if cached.get('forbidden'):
         raise ValueError(cached.get('error') or '账号受限（403），无法预热')
 
-    warmup_models = dict(cached.get('warmup_models') or {})
+    warmup_models = {
+        g: mid for g, mid in (cached.get('warmup_models') or {}).items()
+        if mid and not _is_internal_model_enum(mid)
+    }
+    raw_candidates = cached.get('warmup_candidates') if isinstance(cached.get('warmup_candidates'), dict) else {}
+    warmup_candidates = {}
+    for g, mids in raw_candidates.items():
+        if isinstance(mids, list):
+            cleaned = [m for m in mids if isinstance(m, str) and m.strip() and not _is_internal_model_enum(m)]
+            if cleaned:
+                warmup_candidates[g] = cleaned
     if not warmup_models:
         warmup_models = dict(FALLBACK_WARMUP_MODELS)
 
@@ -787,10 +872,17 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
                 client, bridge.url, access_token, user_agent, ide_type, fallback_project=stored_project
             )
         for grp in target_groups:
-            model_id = warmup_models.get(grp) or FALLBACK_WARMUP_MODELS[grp]
-            res = await _send_single_warmup(
-                client, bridge.url, access_token, user_agent, project_id, model_id, email
-            )
+            cand_list = list(warmup_candidates.get(grp) or [])
+            primary = warmup_models.get(grp) or FALLBACK_WARMUP_MODELS[grp]
+            if primary not in cand_list:
+                cand_list.insert(0, primary)
+            res = None
+            for model_id in cand_list[:4]:
+                res = await _send_single_warmup(
+                    client, bridge.url, access_token, user_agent, project_id, model_id, email
+                )
+                if res['ok'] or res['status'] not in (400, 404):
+                    break
             res['group'] = grp
             results.append(res)
 
@@ -841,7 +933,7 @@ def save_quota_cache(data_dir, quotas):
             k: item[k]
             for k in (
                 'status', 'tier', 'raw_tier', 'project_id', 'fetched_at',
-                'buckets', 'models', 'warmup_models', 'forbidden',
+                'buckets', 'models', 'warmup_models', 'warmup_candidates', 'forbidden',
                 'validation_required', 'error', 'last_warmup',
             )
             if k in item

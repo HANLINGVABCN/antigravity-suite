@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.4 — 2026-12-22
+
+- **切换并启动官方账号时检测外部第三方中转模型配置并弹窗确认备份退出**（Windows 本地版与 Linux 端统一生效）：
+  - [third_party_config.py](third_party_config.py)、[server.py](server.py)、[native_control.py](native_control.py)：实时检测 Antigravity 配置目录 `.gemini/config/config.json` 中是否启用外部工具（如 CC Switch）写入的 `"gateway"` 第三方中转配置（对外状态自动脱敏，不暴露任何密钥）；新增切号参数 `clear_third_party_config`，确认退出前先将原 `"gateway"` 与完整 `config.json` 私有备份到数据目录 `third-party-backups/`，再仅移除 `"gateway"` 字段（完整保留 `plugins`、`sidecars`、`userSettings` 等其他设置），若引擎启动失败回滚则自动恢复原文件。
+  - [portal.html](static/portal.html)、[portal.js](static/portal.js)、[core-toggle.js](static/core-toggle.js)、[floating.js](static/floating.js)、[windows_overlay.py](windows_overlay.py)：点击「切换并启动」（及顶栏启动与悬浮窗切号）且检测到第三方配置时，弹窗提示中转配置概览与明确备份目录，由用户选择「退出第三方配置并切换启动」「保留第三方配置继续」或「取消」（不增加独立的恢复官方按钮）；[tools/build_windows_package.py](tools/build_windows_package.py) 同步补充打包隐藏导入。
+- **修复配额预热误用内部模型枚举并回退至内部 Sandbox 导致假性 403「账号受限」误报**（[quota_service.py](quota_service.py)）：
+  - 解析 `fetchAvailableModels` 时优先取真实 API 模型名（dict key，如 `gemini-4-carbon-low`、`claude-sonnet-5-5-low`），不再误取 `MODEL_GOOGLE_*` / `MODEL_PLACEHOLDER_*` 内部枚举；优先选择 `agentModelSorts` 推荐列表中的轻量活跃模型，遇到 400/404 自动顺延尝试同组候选模型，并自动刷新残留旧枚举缓存。
+  - 预热请求补齐 `requestType: 'agent'`，移除会被 Google 内部 ÜberProxy 拦截的 `sandbox` 回退；遇到 ÜberProxy / HTML 403 时明确区分网关拦截与真实账号风控，不再误报为「账号受限或需安全验证」。
+
 ## 0.13.3 — 2026-12-17
 
 - **修复删除配置后同邮箱重新登录无法自动扫入，并新增「🔄 提取当前登录」一键保存功能**（Windows 本地版与 Linux 端统一生效）：

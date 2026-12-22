@@ -18,6 +18,10 @@
         const target=status?.active_profile_id||status?.default_profile_id||lastProfile||(status?.profiles?.length===1?status.profiles[0].id:null);
         const empty=status?.native_session?.state==='logged_out';
         if(!running&&!target&&!empty){window.alert('请先在配置列表选择需要启动的配置。');return;}
+        if(!running&&!empty&&target&&typeof window.switchProfile==='function'){
+            await window.switchProfile(target);
+            return;
+        }
         pending=running?'stop':'start';render();
         try {
             await fetch(running?'/__suite/api/system/stop':empty?'/__suite/api/system/start':'/__suite/api/profiles/switch',{

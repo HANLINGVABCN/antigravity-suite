@@ -225,14 +225,41 @@ class FloatingOverlay:
             from platform_support.win32 import focus_process_window
             threading.Thread(target=focus_process_window, args=(proc.pid,), daemon=True).start()
 
+    def _confirm_third_party_on_switch(self, tp):
+        if not isinstance(tp, dict) or not tp.get('active'):
+            return False, True
+        from tkinter import messagebox
+        lines = [
+            '检测到当前 Antigravity 启用了外部第三方中转模型配置。',
+        ]
+        if tp.get('url'):
+            lines.append('中转地址：' + str(tp['url']))
+        lines.append('如果不退出，切换官方账号后仍会继续使用第三方模型。')
+        lines.append('选择“是”会先备份到：' + str(tp.get('backup_dir') or '') + '，再退出第三方配置并切换启动。')
+        lines.append('选择“否”将保留第三方配置继续切换；选择“取消”放弃本次切换。')
+        choice = messagebox.askyesnocancel('检测到第三方中转配置', '\n'.join(lines), parent=self.root)
+        if choice is None:
+            return False, False
+        return bool(choice), True
+
     def _dispatch_switch(self, profile_id):
+        tp = None
         if self.server_thread is None:
+            try:
+                st = _overlay_api(self.base_url + '/__suite/api/status', method='GET', timeout=2.0)
+                if isinstance(st, dict):
+                    tp = st.get('third_party_config')
+            except Exception:
+                tp = None
+            clear_tp, proceed = self._confirm_third_party_on_switch(tp)
+            if not proceed:
+                return
             def _req():
                 try:
                     _overlay_api(
                         self.base_url + '/__suite/api/profiles/switch',
                         method='POST',
-                        payload={'profile_id': profile_id},
+                        payload={'profile_id': profile_id, 'clear_third_party_config': clear_tp},
                         timeout=3.0,
                     )
                 except Exception as exc:
@@ -242,9 +269,16 @@ class FloatingOverlay:
         st = self.server_thread.state
         if not st:
             return
+        try:
+            tp = st.third_party_status(profile_id)
+        except Exception:
+            tp = None
+        clear_tp, proceed = self._confirm_third_party_on_switch(tp)
+        if not proceed:
+            return
         def _go():
             try:
-                st.request_start(profile_id)
+                st.request_start(profile_id, clear_third_party_config=clear_tp)
             except Exception as exc:
                 logging.warning('悬浮窗切号失败：%s', exc)
         self.server_thread.call_soon(_go)

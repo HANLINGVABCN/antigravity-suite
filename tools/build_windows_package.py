@@ -57,6 +57,7 @@ HIDDEN_IMPORTS = [
     'shared_history',
     'stream_transport',
     'suite_updater',
+    'third_party_config',
     'two_factor',
     'update_worker',
     'windows_app',

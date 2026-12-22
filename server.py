@@ -76,6 +76,7 @@ class SuiteState:
         self.launch_task=None; self.starting_profile_id=None; self.diagnostics={}; self.detection_tasks={}
         from quota_service import load_quota_cache
         self.quotas=load_quota_cache(self.data); self.quota_tasks={}
+        self.last_third_party_backup=None
         self.outbound_bridge=None; self.engine_proxy_url=None
         self.last_switch=0
         self._last_enforce_at=0
@@ -403,11 +404,34 @@ class SuiteState:
         item=self.proxies.get_proxy(p['proxy_id'])
         if not item: raise ValueError('绑定的代理不存在，请重新选择')
         return self.proxies.get_proxy_url(item)
-    def request_start(self, target, restart=False, bypass_cooldown=False):
+    def third_party_home(self, target=None):
+        pid=target or self.active
+        spec=None
+        if pid:
+            spec=self.profiles.native_runtime.spec_for(pid)
+        if not spec:
+            spec=self.profiles.native_runtime.selected or self.session_ops.runtime()
+        if spec and spec.get('native_home'):
+            return Path(spec['native_home'])
+        if pid and self.profiles.get_profile(pid):
+            return Path(self.profiles.home_for(pid))
+        return Path(self.profiles.home)
+
+    def third_party_status(self, target=None):
+        from third_party_config import inspect_third_party_config
+        return inspect_third_party_config(
+            self.third_party_home(target),
+            self.data,
+            last_backup=self.last_third_party_backup,
+        )
+
+    def request_start(self, target, restart=False, bypass_cooldown=False, clear_third_party_config=False):
         if self.sessions.in_progress():raise ValueError('登录尚未结束，请完成或取消后再切换配置')
         target=self.profiles.native_runtime.resolve(target)
         if not self.profiles.get_profile(target): raise ValueError('档案不存在')
-        if target==self.active and self.supervisor.active_port and not self.busy and not restart and not self.native_requires_restart: return
+        clear_third_party=bool(clear_third_party_config)
+        needs_clear=clear_third_party and bool(self.third_party_status(target).get('active'))
+        if target==self.active and self.supervisor.active_port and not self.busy and not restart and not self.native_requires_restart and not needs_clear: return
         if self.launch_task and not self.launch_task.done():
             if self.starting_profile_id==target: return
             raise ValueError('已有档案正在启动，请等待完成')
@@ -417,7 +441,7 @@ class SuiteState:
         self.starting_profile_id=target
         async def launch():
             try:
-                await self.activate(target)
+                await self.activate(target, clear_third_party_config=clear_third_party)
                 self.request_detection(target)
             except Exception as e:
                 self.last_error=str(e)
@@ -520,7 +544,7 @@ class SuiteState:
                     except Exception:pass
             finally:self.opening_login=False
         self.launch_task=asyncio.create_task(launch())
-    async def activate(self,target):
+    async def activate(self,target,clear_third_party_config=False):
         p=self.profiles.get_profile(target)
         if not p: raise ValueError('档案不存在')
         if self.installer.task and not self.installer.task.done(): raise ValueError('本体操作中，请等待完成')
@@ -533,6 +557,9 @@ class SuiteState:
             old_running=bool(self.supervisor.process and self.supervisor.process.poll() is None)
             proxy_url=self.proxy_url(p); self.busy=True; self.supervisor.is_restarting=True
             switched=False
+            cleared_third_party=None
+            cleared_home=None
+            cleared_uid=None
             try:
                 if p.get('kind')=='existing' and not p.get('available'):raise ValueError('已有共享配置不可接管，请检查本体和权限')
                 if p.get('proxy_id'):
@@ -558,6 +585,20 @@ class SuiteState:
                 await asyncio.to_thread(self.profiles.restore_profile,target)
                 self.bind_engine_home(target)
                 switched=True
+                if clear_third_party_config:
+                    from third_party_config import backup_and_clear_third_party_config
+                    current_spec=self.profiles.native_runtime.spec_for(target) or self.profiles.native_runtime.selected
+                    cleared_home=self.profiles.home
+                    cleared_uid=current_spec.get('native_uid') if current_spec else None
+                    cleared_third_party=await asyncio.to_thread(
+                        backup_and_clear_third_party_config, cleared_home, self.data, cleared_uid
+                    )
+                    if cleared_third_party:
+                        self.last_third_party_backup={
+                            k:cleared_third_party[k]
+                            for k in ('path','at','url','wire_protocol','model_count')
+                            if k in cleared_third_party
+                        }
                 self.loaded=target
                 current_native=self.profiles.native_runtime.spec_for(target)
                 token=self.profiles.installed_token_for_home(self.profiles.home)
@@ -573,6 +614,17 @@ class SuiteState:
             except Exception as e:
                 self.last_error=str(e)
                 await asyncio.to_thread(self.supervisor.stop_antigravity)
+                if cleared_third_party and cleared_home:
+                    try:
+                        from third_party_config import restore_third_party_config_bytes
+                        await asyncio.to_thread(
+                            restore_third_party_config_bytes,
+                            cleared_home,
+                            cleared_third_party.get('original_bytes'),
+                            cleared_uid,
+                        )
+                    except Exception:
+                        pass
                 if old_profile:
                     try:
                         if switched:
@@ -637,6 +689,7 @@ class SuiteState:
                     login_environment_ready=self.login_environment_open and bool(port),
                     opening_login=self.opening_login,
                     logout_protection=self.session_ops.desktop_status,
+                    third_party_config=self.third_party_status(),
                     local_mode=is_local_mode(self.cfg),
                     enforce_managed_launch=bool(self.cfg.get('enforce_managed_launch', False)),
                     overlay_enabled=bool(self.cfg.get('overlay_enabled', False)),
@@ -812,7 +865,7 @@ async def api(request):
         result=await s.capture_native_login()
         return ok(**result)
     if path=='profiles/switch' and method=='POST':
-        s.request_start(d.get('profile_id'))
+        s.request_start(d.get('profile_id'), clear_third_party_config=bool(d.get('clear_third_party_config', False)))
         return web.json_response(dict(ok=True,status='starting',profile_id=d.get('profile_id')),status=202)
     if path=='profiles/detect' and method=='POST':
         s.request_detection(d.get('profile_id'))
@@ -1243,7 +1296,8 @@ async def page(request):
         if operation=='switch':
             identifier=fields.get('profile_id')
             if not any(p['id']==identifier for p in s.profiles.list_profiles()):raise web.HTTPBadRequest()
-            s.request_start(identifier);return web.json_response(dict(ok=True),status=202)
+            s.request_start(identifier, clear_third_party_config=bool(fields.get('clear_third_party_config', False)))
+            return web.json_response(dict(ok=True),status=202)
         if operation=='restart':s.request_start(s.active,restart=True);return web.json_response(dict(ok=True),status=202)
         raise web.HTTPBadRequest()
     if request.path=='/__suite/floating.js': return web.FileResponse(s.static/'floating.js')
