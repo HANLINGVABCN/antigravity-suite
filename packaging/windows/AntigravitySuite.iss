@@ -1,6 +1,6 @@
 ; Antigravity Suite Windows Installer (Inno Setup 6, per-user non-UAC)
 #ifndef AppVersion
-  #define AppVersion "0.13.2"
+  #define AppVersion "0.13.5"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\AntigravitySuite"
@@ -26,8 +26,8 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-Compression=lzma2/max
-SolidCompression=yes
+Compression=lzma2/fast
+SolidCompression=no
 WizardStyle=modern
 OutputDir={#OutputDir}
 OutputBaseFilename=AntigravitySuite-v{#AppVersion}-win64-setup
@@ -52,9 +52,9 @@ Name: "{autoprograms}\Antigravity Suite"; Filename: "{app}\AntigravitySuite.exe"
 Name: "{autodesktop}\Antigravity Suite"; Filename: "{app}\AntigravitySuite.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\AntigravitySuite.exe"; Parameters: "--repair-permissions"; Flags: runhidden waituntilterminated; Check: IsAdmin
-Filename: "{app}\AntigravitySuite.exe"; Parameters: "--install-autostart"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: autostart
-Filename: "{app}\AntigravitySuite.exe"; Parameters: "--takeover-shortcuts"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: takeover
+Filename: "{app}\AntigravitySuite.exe"; Parameters: "--repair-permissions"; Flags: runhidden waituntilterminated; Check: IsAdminNormalInstall
+Filename: "{app}\AntigravitySuite.exe"; Parameters: "--install-autostart"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: autostart; Check: IsNormalInstall
+Filename: "{app}\AntigravitySuite.exe"; Parameters: "--takeover-shortcuts"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: takeover; Check: IsNormalInstall
 Filename: "{app}\AntigravitySuite.exe"; Description: "启动 Antigravity Suite 本地控制中心"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\AntigravitySuite.exe"; Flags: nowait runasoriginaluser; Check: HasAutoUpdateRelaunch
 
@@ -76,13 +76,26 @@ begin
     end;
 end;
 
+function IsNormalInstall: Boolean;
+begin
+  Result := not HasAutoUpdateRelaunch;
+end;
+
+function IsAdminNormalInstall: Boolean;
+begin
+  Result := IsAdmin and (not HasAutoUpdateRelaunch);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
   Result := '';
   // Stop any running AntigravitySuite.exe (main + overlay) without /T so an installer spawned by
-  // in-app auto-update is never terminated.
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM AntigravitySuite.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
+  // in-app auto-update is never terminated and running Antigravity.exe stays untouched.
+  if Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM AntigravitySuite.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if ResultCode = 0 then
+      Sleep(200);
+  end;
 end;

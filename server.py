@@ -83,6 +83,7 @@ class SuiteState:
         self.on_notify=None
         self.on_window_action=None
         self.on_app_exit=None
+        self.preserve_antigravity_on_exit=False
         self.pending_imports={}
         self.auth_lock=asyncio.Lock();self.pending_mfa={};self.security_attempts={}
         self.password_semaphore=asyncio.Semaphore(2);self.detection_lock=asyncio.Lock()
@@ -656,6 +657,20 @@ class SuiteState:
                 await asyncio.to_thread(self.profiles.save_active_to_profile,self.active)
         finally:
             self.busy=False; self.supervisor.is_restarting=False
+
+    def should_preserve_antigravity_on_exit(self):
+        return bool(self.preserve_antigravity_on_exit)
+
+    async def detach_for_update(self):
+        """Detach Suite cleanly during self-update without closing a running Antigravity instance."""
+        try:
+            await self.sync_native_login(force=True)
+        except Exception:
+            logging.debug('更新前同步登录状态失败，跳过', exc_info=True)
+        if hasattr(self.supervisor, 'detach'):
+            await asyncio.to_thread(self.supervisor.detach)
+        else:
+            self.supervisor._running = False
 
     def request_exit(self, expected_profile_id=None):
         if expected_profile_id is not None and expected_profile_id!=self.active:
@@ -1344,6 +1359,11 @@ async def resources(app):
                                  auto_decompress=False,cookie_jar=aiohttp.DummyCookieJar(),trust_env=False)
     boot=None
     if s.discovery_enabled:
+        if not s.updater.busy() and s.profiles.get_profile(s.active):
+            try:
+                await s.prepare_engine_proxy(s.profiles.get_profile(s.active))
+            except Exception:
+                logging.warning('启动预备出站代理桥失败，将在刷新后重试', exc_info=True)
         await s.refresh_existing(import_logins=True)
         if not s.updater.busy():await s.session_ops.protect_existing()
         if not s.updater.busy():await s.initialize_account_layout()
@@ -1371,7 +1391,9 @@ async def resources(app):
             target=resumed or s.cfg.get('default_profile_id')
             common=s.profiles.native_runtime
             migrate=bool(common.selected and target and (not common.binding or common.binding['profile_id']!=target))
-            if target and (not s.supervisor.active_port or migrate):s.request_start(target,restart=migrate)
+            running_adopted=bool(s.supervisor.process and s.supervisor.process.poll() is None)
+            if target and ((not s.supervisor.active_port and not running_adopted) or migrate):
+                s.request_start(target,restart=migrate)
         except Exception as e: s.last_error=str(e); logging.error('默认档案启动失败：%s',e)
     if s.cfg.get('default_profile_id') or s.cfg.get('restart_resume_profile_id'): boot=asyncio.create_task(autoboot())
     elif s.cfg.get('login_environment'):boot=asyncio.create_task(autoboot())
@@ -1389,8 +1411,11 @@ async def resources(app):
     if s.installer.task and not s.installer.task.done():
         s.installer.task.cancel(); await asyncio.gather(s.installer.task,return_exceptions=True)
     async with s.lock:
-        await s.stop_and_save()
-        await asyncio.to_thread(s.supervisor.close)
+        if s.should_preserve_antigravity_on_exit():
+            await s.detach_for_update()
+        else:
+            await s.stop_and_save()
+            await asyncio.to_thread(s.supervisor.close)
     await s.http.close()
     await s.stream_http.close()
     if s.outbound_bridge: await s.outbound_bridge.close()

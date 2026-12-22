@@ -103,11 +103,31 @@ def _windows_asset_name(tag, mode):
     return f'AntigravitySuite-{tag}-win64-portable.zip'
 
 
+def _format_bytes(size):
+    size = max(0, int(size or 0))
+    if size >= 1024 * 1024:
+        return f'{size / (1024 * 1024):.1f} MB'
+    if size >= 1024:
+        return f'{size / 1024:.0f} KB'
+    return f'{size} B'
+
+
+def _format_speed(bps):
+    bps = max(0, int(bps or 0))
+    if bps >= 1024 * 1024:
+        return f'{bps / (1024 * 1024):.1f} MB/s'
+    if bps >= 1024:
+        return f'{bps / 1024:.0f} KB/s'
+    return f'{bps} B/s'
+
+
 def _launch_windows_detached(cmd, cwd=None):
+    exe_name = Path(str(cmd[0])).name.lower() if cmd else ''
+    is_console = exe_name in {'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'cmd', 'cmd.exe'}
     flags = (
         getattr(subprocess, 'DETACHED_PROCESS', 0)
         | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-        | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        | (getattr(subprocess, 'CREATE_NO_WINDOW', 0) if is_console else 0)
     )
     return subprocess.Popen(
         cmd,
@@ -158,6 +178,7 @@ class SuiteUpdater:
         self.state=state;self.root=state.data/'updates';self.status_file=self.root/'status.json'
         self.task=None;self.check_lock=asyncio.Lock();self.start_lock=asyncio.Lock();self.release=None
         self.checked_at=0;self.last_check_error=''
+        self._progress_callback=None
         self.controller=detect_controller()
         self.windows_mode=detect_windows_update_mode()
         old=self.job_status()
@@ -208,9 +229,9 @@ class SuiteUpdater:
         if self.windows_mode:
             supported = True
             support_reason = (
-                'Windows 安装版一键更新：自动下载官方安装程序、校验 SHA-256、静默覆盖安装并重启（保留全部账号、代理与聊天记录）。'
+                'Windows 安装版一键更新：自动下载官方安装程序、校验 SHA-256、快速覆盖安装并重启控制中心（全程不关闭反重力，保留全部账号、代理与聊天记录）。'
                 if self.windows_mode == 'installer'
-                else 'Windows 便携版一键更新：自动下载官方便携包、校验 SHA-256、替换程序文件并重启（保留全部账号、代理与聊天记录）。'
+                else 'Windows 便携版一键更新：自动下载官方便携包、校验 SHA-256、替换程序文件并重启控制中心（全程不关闭反重力，保留全部账号、代理与聊天记录）。'
             )
         elif self.controller:
             supported = bool(os.access(SUITE_DIR, os.W_OK))
@@ -230,21 +251,27 @@ class SuiteUpdater:
             checked_at=self.checked_at,check_error=self.last_check_error,release_url=self.release.get('html_url') if self.release else None,
             notes=(self.release.get('body') or '')[:16000] if self.release else '',job=self.job_status())
 
-    async def _download_once(self,url,dest,limit,expected_size=None,proxy_url=None,trust_env=False):
+    async def _download_once(self,url,dest,limit,expected_size=None,proxy_url=None,trust_env=False,on_progress=None):
         timeout=aiohttp.ClientTimeout(total=240,sock_connect=15)
+        callback=on_progress or self._progress_callback
         async with aiohttp.ClientSession(timeout=timeout,trust_env=trust_env,cookie_jar=aiohttp.DummyCookieJar()) as client:
             async with client.get(url,headers={'User-Agent':'antigravity-suite-updater','Accept':'application/vnd.github+json'},allow_redirects=True,proxy=proxy_url) as response:
                 if response.status!=200:raise ValueError('发布服务器暂时不可用，请稍后重试')
                 final=urlsplit(str(response.url))
                 if final.scheme!='https' or final.hostname not in {'api.github.com','github.com','release-assets.githubusercontent.com','objects.githubusercontent.com'}:
                     raise ValueError('更新附件跳转来源无效')
+                total=expected_size or response.content_length
                 size=0
                 with Path(dest).open('wb') as output:
                     async for content in response.content.iter_chunked(65536):
                         size+=len(content)
                         if size>limit:raise ValueError('发布附件超过大小限制')
                         output.write(content)
+                        if callback:
+                            callback(size,total)
                 if expected_size is not None and size!=expected_size:raise ValueError('发布附件下载不完整')
+                if callback:
+                    callback(size,total or size)
 
     async def _download(self,url,dest,limit,expected_size=None):
         trust_env = bool(sys.platform == 'win32' and self.state.is_local_mode())
@@ -297,12 +324,50 @@ class SuiteUpdater:
             finally:path.unlink(missing_ok=True)
         return self.status()
 
+    def _make_download_reporter(self, plan, label):
+        from update_worker import progress
+        started = time.monotonic()
+        last_emit = [0.0]
+
+        def _report(downloaded, total):
+            now = time.monotonic()
+            done = bool(total and downloaded >= total)
+            if not done and last_emit[0] and (now - last_emit[0]) < 0.35:
+                return
+            last_emit[0] = now
+            elapsed = max(now - started, 0.1)
+            speed_bps = int(downloaded / elapsed)
+            if total and total > 0:
+                pct = min(100, int(downloaded * 100 / total))
+                msg = f'正在下载{label}… {pct}%（{_format_bytes(downloaded)} / {_format_bytes(total)}，{_format_speed(speed_bps)}）'
+            else:
+                pct = None
+                msg = f'正在下载{label}… 已下载 {_format_bytes(downloaded)}（{_format_speed(speed_bps)}）'
+            progress(
+                plan,
+                'downloading',
+                msg,
+                progress_percent=pct,
+                downloaded_bytes=downloaded,
+                total_bytes=total,
+                speed_bps=speed_bps,
+            )
+
+        return _report
+
     async def start(self):
         async with self.start_lock:
             if self.busy():return self.status()
             if not self.controller and not self.windows_mode:
                 raise ValueError(self.status()['support_reason'])
-            await self.check()
+            fresh_release = bool(
+                self.release
+                and self.checked_at
+                and (time.time() - self.checked_at) < 300
+                and not self.last_check_error
+            )
+            if not fresh_release:
+                await self.check()
             if not self.status()['update_available']:return self.status()
             if not self.windows_mode and not os.access(SUITE_DIR,os.W_OK):
                 raise ValueError('管理服务没有源码目录写权限，无法自动更新')
@@ -321,7 +386,7 @@ class SuiteUpdater:
                 source=str(job/'source'),state_file=str(self.status_file),controller=self.controller,
                 windows_mode=self.windows_mode,
                 version=self.release['tag_name'][1:],started_at=time.time(),resume_profile_id=resume_profile_id)
-            atomic_json(self.status_file,dict(job_id=job_id,phase='queued',message='更新任务已提交',target_version=plan['version'],started_at=plan['started_at']))
+            atomic_json(self.status_file,dict(job_id=job_id,phase='queued',message='更新任务已提交，准备下载…',target_version=plan['version'],started_at=plan['started_at'],progress_percent=0))
             if self.windows_mode:
                 self.task=asyncio.create_task(self.prepare_windows(plan,dict(self.release)))
             else:
@@ -332,16 +397,28 @@ class SuiteUpdater:
         from update_worker import progress
         job=Path(plan['job_dir']);lock=self.root/'update.lock'
         mode = plan.get('windows_mode') or self.windows_mode or 'installer'
+        saved_resume = False
         try:
             name = _windows_asset_name(release['tag_name'], mode)
-            progress(plan,'downloading',f'正在从 GitHub 下载 Windows 更新包（{name}）…')
             asset = release_asset(release, name, max_size=128 * 1024 * 1024)
             checksum = release_asset(release, name + '.sha256', max_size=4096)
+            progress(
+                plan,
+                'downloading',
+                f'正在连接 GitHub 下载 Windows 更新包（{_format_bytes(asset["size"])}）…',
+                progress_percent=0,
+                downloaded_bytes=0,
+                total_bytes=asset['size'],
+            )
             local_pkg = job / name
             local_sha = job / (name + '.sha256')
-            await self._download(asset['browser_download_url'], local_pkg, 128 * 1024 * 1024, asset['size'])
+            self._progress_callback = self._make_download_reporter(plan, 'Windows 更新包')
+            try:
+                await self._download(asset['browser_download_url'], local_pkg, 128 * 1024 * 1024, asset['size'])
+            finally:
+                self._progress_callback = None
             await self._download(checksum['browser_download_url'], local_sha, 4096, checksum['size'])
-            progress(plan,'verifying','正在校验 Windows 更新包 SHA-256…')
+            progress(plan,'verifying','下载完成，正在校验 Windows 更新包 SHA-256…',progress_percent=100)
             text = local_sha.read_text(encoding='utf-8').strip()
             if not re.fullmatch(r'[a-fA-F0-9]{64}\s+\*?' + re.escape(name), text):
                 raise ValueError('发布校验文件格式无效')
@@ -354,11 +431,17 @@ class SuiteUpdater:
                 raise ValueError('GitHub 发布附件校验值不匹配')
 
             install_dir = Path(sys.executable).resolve().parent
+            if plan.get('resume_profile_id'):
+                self.state.cfg['restart_resume_profile_id'] = plan['resume_profile_id']
+                self.state.persist()
+                saved_resume = True
+            self.state.preserve_antigravity_on_exit = True
+
             if mode == 'installer':
-                progress(plan,'installing','校验通过，正在启动静默覆盖安装程序…')
+                progress(plan,'installing','校验通过，正在启动安装程序（反重力保持运行）…',progress_percent=100,preserve_antigravity=True)
                 cmd = [
                     str(local_pkg),
-                    '/VERYSILENT',
+                    '/SILENT',
                     '/SUPPRESSMSGBOXES',
                     '/NORESTART',
                     '/SP-',
@@ -367,7 +450,7 @@ class SuiteUpdater:
                 ]
                 proc = await asyncio.to_thread(_launch_windows_detached, cmd, job)
             else:
-                progress(plan,'installing','校验通过，正在解压便携更新包…')
+                progress(plan,'installing','校验通过，正在解压便携更新包（反重力保持运行）…',progress_percent=100,preserve_antigravity=True)
                 extracted = await asyncio.to_thread(_extract_portable_zip, local_pkg, job / 'portable')
                 ps1 = job / 'apply-portable-update.ps1'
                 src_q = str(extracted).replace("'", "''")
@@ -381,7 +464,7 @@ class SuiteUpdater:
                     f"  Start-Sleep -Milliseconds 250\n"
                     f"}}\n"
                     f"taskkill /IM AntigravitySuite.exe /F | Out-Null\n"
-                    f"Start-Sleep -Milliseconds 400\n"
+                    f"Start-Sleep -Milliseconds 200\n"
                     f"Copy-Item -Path '{src_q}\\*' -Destination '{dst_q}' -Recurse -Force\n"
                     f"Start-Process -FilePath '{exe_q}' -WorkingDirectory '{dst_q}'\n"
                     f"Start-Sleep -Seconds 2\n"
@@ -391,11 +474,21 @@ class SuiteUpdater:
                 cmd = ['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', str(ps1)]
                 proc = await asyncio.to_thread(_launch_windows_detached, cmd, job)
 
-            progress(plan,'restarting','正在自动覆盖安装并重启 Antigravity Suite，请稍候…',worker_pid=getattr(proc,'pid',None))
-            await asyncio.sleep(0.8)
+            progress(
+                plan,
+                'restarting',
+                '正在覆盖安装并重启控制中心（反重力保持运行），请稍候…',
+                worker_pid=getattr(proc,'pid',None),
+                progress_percent=100,
+                preserve_antigravity=True,
+            )
+            await asyncio.sleep(0.4)
             if callable(getattr(self.state, 'on_app_exit', None)):
                 self.state.on_app_exit()
         except Exception as exc:
+            self.state.preserve_antigravity_on_exit = False
+            if saved_resume and self.state.cfg.pop('restart_resume_profile_id', None):
+                self.state.persist()
             progress(plan,'error',f'Windows 自动更新失败：{exc}')
             if lock.is_file() and lock.read_text(encoding='utf-8').strip()==plan['job_id']:lock.unlink()
 
@@ -403,12 +496,16 @@ class SuiteUpdater:
         from update_worker import progress
         job=Path(plan['job_dir']);lock=self.root/'update.lock'
         try:
-            progress(plan,'downloading','正在从项目 GitHub 发布页下载更新包')
             name='antigravity-suite-'+release['tag_name']+'-source.zip'
             archive=release_asset(release,name);checksum=release_asset(release,name+'.sha256')
-            await self._download(archive['browser_download_url'],job/'source.zip',32*1024*1024,archive['size'])
+            progress(plan,'downloading',f'正在从项目 GitHub 发布页下载更新包（{_format_bytes(archive["size"])}）…',progress_percent=0,downloaded_bytes=0,total_bytes=archive['size'])
+            self._progress_callback = self._make_download_reporter(plan, '更新包')
+            try:
+                await self._download(archive['browser_download_url'],job/'source.zip',32*1024*1024,archive['size'])
+            finally:
+                self._progress_callback = None
             await self._download(checksum['browser_download_url'],job/'source.zip.sha256',4096,checksum['size'])
-            progress(plan,'verifying','正在校验更新包及版本')
+            progress(plan,'verifying','正在校验更新包及版本',progress_percent=100)
             text=(job/'source.zip.sha256').read_text(encoding='utf-8').strip()
             if not re.fullmatch(r'[a-fA-F0-9]{64}\s+\*?'+re.escape(name),text):raise ValueError('发布校验文件格式无效')
             expected=text.split()[0].lower();actual=hashlib.sha256((job/'source.zip').read_bytes()).hexdigest()

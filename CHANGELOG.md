@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.5 — 2026-12-22
+
+- **优化项目自动更新体验：更新控制中心期间保持反重力运行不中断、实时进度条与安装包加速**：
+  - [process_supervisor.py](process_supervisor.py)、[server.py](server.py)、[suite_updater.py](suite_updater.py)：Windows 桌面端自动更新退出旧版控制中心时仅执行 `detach()`，不再关闭正在运行的 `Antigravity.exe`；启动前落盘 `restart_resume_profile_id` 并在新版重启后先预备出站代理桥（复用 `shared_proxy_port`）再热接管运行中实例，避免误杀或重复拉起反重力。
+  - [suite_updater.py](suite_updater.py)、[portal.html](static/portal.html)、[update.js](static/update.js)：点击「一键下载并更新」时复用 5 分钟内刚检查过的版本缓存（消除重复请求 GitHub 导致的按钮卡顿），前端点击瞬间立即切换状态与进度条，并以 600ms 轮询实时展示下载百分比、已下载/总大小（MB）与下载速率。
+  - [packaging/windows/AntigravitySuite.iss](packaging/windows/AntigravitySuite.iss)、[suite_updater.py](suite_updater.py)：Windows 安装包改为 `lzma2/fast` + `SolidCompression=no` 显著提速解压覆盖，自动更新（`/RELAUNCH`）时跳过重复执行开机自启与快捷方式接管子进程，并将覆盖参数由 `/VERYSILENT` 调整为 `/SILENT` 以显示原生安装进度条窗口。
+
 ## 0.13.4 — 2026-12-22
 
 - **切换并启动官方账号时检测外部第三方中转模型配置并弹窗确认备份退出**（Windows 本地版与 Linux 端统一生效）：

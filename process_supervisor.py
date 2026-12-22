@@ -274,6 +274,11 @@ class ProcessSupervisor:
             except Exception:
                 logging.debug('后台监控循环发生临时异常，继续观测', exc_info=True)
             time.sleep(1)
+    def detach(self):
+        """Stop monitoring without terminating a running Antigravity instance."""
+        self._running=False
+        with self._lock:
+            self.process=None;self.active_port=None;self.active_scheme=None
     def close(self):
         self._running=False
         self.stop_antigravity()

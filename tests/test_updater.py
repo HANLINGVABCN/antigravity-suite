@@ -331,11 +331,13 @@ def test_windows_installer_auto_update_verifies_sha256_and_launches_relaunch_ins
         assert len(launched) == 1
         cmd, _ = launched[0]
         assert cmd[0].endswith('AntigravitySuite-v99.0.0-win64-setup.exe')
-        assert '/VERYSILENT' in cmd and '/RELAUNCH' in cmd and '/NORESTART' in cmd
+        assert '/SILENT' in cmd and '/RELAUNCH' in cmd and '/NORESTART' in cmd
         assert any(arg.startswith('/DIR=') for arg in cmd)
+        assert state.preserve_antigravity_on_exit is True
         assert exited == [True]
         st = updater.job_status()
         assert st['phase'] == 'restarting' and st['worker_pid'] == 43210
+        assert st['preserve_antigravity'] is True and st['progress_percent'] == 100
 
     asyncio.run(scenario())
 
@@ -411,4 +413,180 @@ def test_windows_portable_zip_extraction_validates_paths(tmp_path):
         zf.writestr('AntigravitySuite/../escape.exe', b'bad')
     with pytest.raises(ValueError):
         _extract_portable_zip(bad, tmp_path / 'out-bad')
+
+
+def test_update_start_reuses_recent_check_without_redundant_github_request(tmp_path, monkeypatch):
+    import suite_updater
+    from types import SimpleNamespace
+
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        state = app['state']
+        updater = state.updater
+        updater.controller = None
+        updater.windows_mode = 'installer'
+
+        fake_exe = tmp_path / 'fake-setup.exe'
+        fake_exe.write_bytes(b'MZ' + b'0' * 128)
+        meta, checksum = _windows_release(fake_exe, '99.0.0', mode='installer')
+        check_hits = []
+
+        async def download(url, dest, limit, expected_size=None):
+            if '/releases/latest' in url:
+                check_hits.append(url)
+                Path(dest).write_text(json.dumps(meta), encoding='utf-8')
+            elif url.endswith('.sha256'):
+                Path(dest).write_text(checksum, encoding='utf-8')
+            else:
+                shutil.copy2(fake_exe, dest)
+
+        updater._download = download
+        monkeypatch.setattr(suite_updater, '_launch_windows_detached', lambda cmd, cwd=None: SimpleNamespace(pid=43211))
+        state.on_app_exit = lambda: None
+
+        await updater.check()
+        assert len(check_hits) == 1
+
+        await updater.start()
+        await updater.task
+        # start() must reuse the fresh check() result instead of hitting GitHub API again.
+        assert len(check_hits) == 1
+
+    asyncio.run(scenario())
+
+
+def test_windows_update_preserves_running_antigravity_on_exit_and_adopts_on_restart(tmp_path, monkeypatch):
+    import suite_updater
+    from types import SimpleNamespace
+
+    class TrackingSupervisor(FakeSupervisor):
+        def __init__(self, port=45000):
+            super().__init__(port)
+            self.stopped = 0
+            self.closed = 0
+            self.detached = 0
+
+        def stop_antigravity(self):
+            self.stopped += 1
+            super().stop_antigravity()
+
+        def close(self):
+            self.closed += 1
+            super().close()
+
+        def detach(self):
+            self.detached += 1
+            self._running = False
+
+    async def scenario():
+        # 1. During Windows auto-update shutdown, Antigravity must NOT be stopped or closed.
+        sup = TrackingSupervisor(45000)
+        app = create_app(config(tmp_path / 'u1'), supervisor=sup)
+        state = app['state']
+        prof = state.profiles.create_profile('Active Account')
+        state.active = prof['id']
+        sup.process = FakeProcess()
+        state.updater.controller = None
+        state.updater.windows_mode = 'installer'
+
+        fake_exe = tmp_path / 'fake-setup.exe'
+        fake_exe.write_bytes(b'MZ' + b'2' * 128)
+        meta, checksum = _windows_release(fake_exe, '99.0.0', mode='installer')
+
+        async def download(url, dest, limit, expected_size=None):
+            if '/releases/latest' in url:
+                Path(dest).write_text(json.dumps(meta), encoding='utf-8')
+            elif url.endswith('.sha256'):
+                Path(dest).write_text(checksum, encoding='utf-8')
+            else:
+                shutil.copy2(fake_exe, dest)
+
+        state.updater._download = download
+        monkeypatch.setattr(suite_updater, '_launch_windows_detached', lambda cmd, cwd=None: SimpleNamespace(pid=43212))
+        state.on_app_exit = lambda: None
+
+        runner, _ = await start(app)
+        await state.updater.start()
+        await state.updater.task
+        assert state.cfg.get('restart_resume_profile_id') == prof['id']
+        await runner.cleanup()
+        assert sup.stopped == 0 and sup.closed == 0 and sup.detached == 1
+
+        # 2. On normal shutdown (not updating), Antigravity IS stopped as before.
+        sup_normal = TrackingSupervisor(45001)
+        app_normal = create_app(config(tmp_path / 'u2'), supervisor=sup_normal)
+        sup_normal.process = FakeProcess()
+        runner_n, _ = await start(app_normal)
+        await runner_n.cleanup()
+        assert sup_normal.stopped >= 1 and sup_normal.closed == 1
+
+        # 3. After restart, if Antigravity was preserved and already running, autoboot must NOT restart it.
+        kept_id = 'a' * 32
+        sup_boot = TrackingSupervisor(None)
+        sup_boot.process = FakeProcess()
+        sup_boot.active_port = None
+        cfg_boot = config(tmp_path / 'u3')
+        cfg_boot['restart_resume_profile_id'] = kept_id
+        app_boot = create_app(cfg_boot, supervisor=sup_boot)
+        st_boot = app_boot['state']
+        st_boot.profiles.create_profile('Kept Account', identifier=kept_id)
+        st_boot.active = kept_id
+        start_calls = []
+        st_boot.request_start = lambda *a, **kw: start_calls.append((a, kw))
+        runner_b, _ = await start(app_boot)
+        await asyncio.sleep(0.05)
+        try:
+            assert start_calls == []
+        finally:
+            st_boot.preserve_antigravity_on_exit = True
+            await runner_b.cleanup()
+
+        # 4. If Antigravity was NOT running on restart, autoboot still restores the resumed profile.
+        sup_stopped = TrackingSupervisor(None)
+        sup_stopped.process = None
+        sup_stopped.active_port = None
+        cfg_stopped = config(tmp_path / 'u4')
+        cfg_stopped['restart_resume_profile_id'] = kept_id
+        app_stopped = create_app(cfg_stopped, supervisor=sup_stopped)
+        st_stopped = app_stopped['state']
+        st_stopped.profiles.create_profile('Stopped Account', identifier=kept_id)
+        st_stopped.active = kept_id
+        resume_calls = []
+        st_stopped.request_start = lambda *a, **kw: resume_calls.append((a, kw))
+        runner_s, _ = await start(app_stopped)
+        await asyncio.sleep(0.05)
+        try:
+            assert len(resume_calls) == 1 and resume_calls[0][0] == (kept_id,)
+        finally:
+            await runner_s.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_download_progress_reporter_records_percent_bytes_and_speed(tmp_path):
+    app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+    updater = app['state'].updater
+    status_file = tmp_path / 'updates' / 'status.json'
+    plan = dict(job_id='dl1', version='99.0.0', started_at=time.time(), state_file=str(status_file))
+    report = updater._make_download_reporter(plan, 'Windows 更新包')
+    report(5 * 1024 * 1024, 10 * 1024 * 1024)
+    st = json.loads(status_file.read_text(encoding='utf-8'))
+    assert st['phase'] == 'downloading'
+    assert st['progress_percent'] == 50
+    assert st['downloaded_bytes'] == 5 * 1024 * 1024
+    assert st['total_bytes'] == 10 * 1024 * 1024
+    assert st['speed_bps'] > 0
+    assert '50%' in st['message']
+    report(10 * 1024 * 1024, 10 * 1024 * 1024)
+    st2 = json.loads(status_file.read_text(encoding='utf-8'))
+    assert st2['progress_percent'] == 100
+
+
+def test_windows_installer_script_uses_fast_decompression_and_skips_redundant_run_tasks_on_relaunch():
+    iss = (Path(__file__).parents[1] / 'packaging/windows/AntigravitySuite.iss').read_text(encoding='utf-8')
+    assert 'Compression=lzma2/fast' in iss
+    assert 'SolidCompression=no' in iss
+    assert 'Check: IsNormalInstall' in iss
+    assert 'Check: HasAutoUpdateRelaunch' in iss
+
 
