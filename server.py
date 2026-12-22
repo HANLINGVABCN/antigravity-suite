@@ -441,7 +441,10 @@ class SuiteState:
         self.starting_profile_id=target
         async def launch():
             try:
-                await self.activate(target, clear_third_party_config=clear_third_party)
+                if clear_third_party:
+                    await self.activate(target, clear_third_party_config=True)
+                else:
+                    await self.activate(target)
                 self.request_detection(target)
             except Exception as e:
                 self.last_error=str(e)
