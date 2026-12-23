@@ -52,6 +52,13 @@ FALLBACK_WARMUP_MODELS = {
     'claude': 'claude-sonnet-5-5-low',
 }
 
+_WARMUP_VERIFY_DELAY = 1.0
+_FULL_WINDOW_SECONDS = {
+    '5h': 5 * 3600,
+    'daily': 24 * 3600,
+    'weekly': 7 * 86400,
+}
+
 _CHANGELIST_RE = re.compile(rb'changelist\s+(\d{7,12})')
 _SEMVER_RE = re.compile(r'^\d+\.\d+\.\d+$')
 _CL_RE = re.compile(r'^\d{7,12}$')
@@ -263,6 +270,30 @@ def _parse_iso_future(iso_str):
         return False
 
 
+def _is_sliding_placeholder_reset(window, reset_time, frac=None, now_ts=None):
+    """Return True when reset_time is missing or merely Google's unstarted full-window placeholder."""
+    if not reset_time or not isinstance(reset_time, str):
+        return True
+    if isinstance(frac, (int, float)) and float(frac) < 0.999999:
+        return False
+    try:
+        dt = datetime.datetime.fromisoformat(reset_time.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return True
+    now_ts = time.time() if now_ts is None else now_ts
+    remaining_sec = dt.timestamp() - now_ts
+    if remaining_sec <= 15:
+        return True
+    full_window = _FULL_WINDOW_SECONDS.get(window)
+    # When remainingFraction == 1.0 and resetTime sits within 3 minutes of a full window (5h / 24h / 7d),
+    # Google has not locked the billing window yet (it slides forward with wall-clock time).
+    if full_window and remaining_sec >= full_window - 180:
+        return True
+    return False
+
+
 def _format_bucket_label(group_key, group_display, bucket_id, bucket_display, window):
     win = str(window or '').lower()
     bid = str(bucket_id or '').lower()
@@ -298,7 +329,7 @@ def _is_retired_or_non_text_model(model_id, info):
 
 
 def pick_warmup_candidates(models_list, limit=4):
-    """Rank live text models per quota group (gemini / claude) for minimal-token warmup with fallback."""
+    """Rank live quota-billed text models per group (gemini / claude) for cycle warmup with fallback."""
     by_group = {}
     for item in models_list or []:
         mid = str(item.get('id') or '').strip()
@@ -311,32 +342,39 @@ def pick_warmup_candidates(models_list, limit=4):
 
     chosen = {}
     if 'gemini' in by_group:
+        pool = by_group['gemini']
+        # Strictly prefer official user-selectable models in agentModelSorts (never background flash-lite/tiered aliases).
+        sort_pool = [m for m in pool if m.get('in_agent_sorts')]
+        active_pool = sort_pool or pool
+
         def _gemini_rank(m):
             low = m['id'].lower()
-            is_low = 'low' in low
-            is_lite = 'lite' in low
-            is_flash = 'flash' in low
-            is_legacy_25 = low.startswith('gemini-2.5-')
+            is_low = '-low' in low or low.endswith('low')
+            is_medium = '-medium' in low
+            is_lite_or_tiered = ('flash-lite' in low or 'tiered' in low or 'worker' in low or low.startswith('gemini-2.5-'))
             is_orchestrator = 'orchestrator' in low or 'sonar' in low
             is_in_sort = bool(m.get('in_agent_sorts'))
             is_rec = bool(m.get('recommended'))
-            # Prefer actively selectable models (in agentModelSorts) and lightweight flash/low/lite variants.
-            return (not is_rec, not is_in_sort, is_orchestrator, is_legacy_25, not is_flash, not (is_low or is_lite), low)
+            return (not is_in_sort, is_lite_or_tiered, is_orchestrator, not is_rec, not is_low, not is_medium, low)
 
-        chosen['gemini'] = [m['id'] for m in sorted(by_group['gemini'], key=_gemini_rank)[:limit]]
+        chosen['gemini'] = [m['id'] for m in sorted(active_pool, key=_gemini_rank)[:limit]]
 
     if 'claude' in by_group:
+        pool = by_group['claude']
+        sort_pool = [m for m in pool if m.get('in_agent_sorts')]
+        active_pool = sort_pool or pool
+
         def _claude_rank(m):
             low = m['id'].lower()
             is_haiku = 'haiku' in low
             is_sonnet = 'sonnet' in low
-            is_low = 'low' in low
+            is_low = '-low' in low or low.endswith('low')
             is_claude = 'claude' in low
             is_in_sort = bool(m.get('in_agent_sorts'))
             is_rec = bool(m.get('recommended'))
-            return (not is_rec, not is_in_sort, not is_claude, not (is_haiku or is_sonnet), not is_low, low)
+            return (not is_in_sort, not is_rec, not is_claude, not (is_haiku or is_sonnet), not is_low, low)
 
-        chosen['claude'] = [m['id'] for m in sorted(by_group['claude'], key=_claude_rank)[:limit]]
+        chosen['claude'] = [m['id'] for m in sorted(active_pool, key=_claude_rank)[:limit]]
 
     return chosen
 
@@ -349,18 +387,20 @@ def pick_warmup_models(models_list):
 
 def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', project_id=None):
     """Normalize retrieveUserQuotaSummary + fetchAvailableModels into a unified UI-ready structure."""
-    official_ids = set()
+    agent_sort_ids = set()
+    tiered_ids = set()
     if isinstance(models_json, dict):
         for sort in models_json.get('agentModelSorts') or []:
             for grp in (sort or {}).get('groups') or []:
                 for mid in (grp or {}).get('modelIds') or []:
                     if isinstance(mid, str) and mid.strip():
-                        official_ids.add(mid.strip().lower())
+                        agent_sort_ids.add(mid.strip().lower())
         for ids in (models_json.get('tieredModelIds') or {}).values():
             if isinstance(ids, list):
                 for mid in ids:
                     if isinstance(mid, str) and mid.strip():
-                        official_ids.add(mid.strip().lower())
+                        tiered_ids.add(mid.strip().lower())
+    official_ids = agent_sort_ids | tiered_ids
 
     models = []
     raw_models = models_json.get('models') if isinstance(models_json, dict) else None
@@ -368,7 +408,7 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
         for key, info in raw_models.items():
             if not isinstance(info, dict):
                 continue
-            # Dict key is the real API model ID (e.g. 'gemini-3.5-flash-lite', 'claude-sonnet-5-5-low');
+            # Dict key is the real API model ID (e.g. 'gemini-4-carbon-low', 'claude-sonnet-5-5-low');
             # info['model'] is often an internal protobuf enum ('MODEL_PLACEHOLDER_Mxxx') that returns 404.
             key_id = str(key or '').strip()
             info_model = str(info.get('model') or '').strip()
@@ -377,13 +417,15 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
                 continue
             qinfo = info.get('quotaInfo') if isinstance(info.get('quotaInfo'), dict) else {}
             frac = qinfo.get('remainingFraction')
+            frac_val = float(frac) if isinstance(frac, (int, float)) else None
             pct = None
-            if isinstance(frac, (int, float)):
-                pct = max(0, min(100, int(round(float(frac) * 100.0))))
+            if frac_val is not None:
+                pct = max(0, min(100, int(round(frac_val * 100.0))))
             elif qinfo.get('resetTime'):
                 pct = 0
-            in_sort = (model_id.lower() in official_ids) or (key_id.lower() in official_ids)
-            rec = bool(info.get('recommended')) or in_sort
+            in_sort = (model_id.lower() in agent_sort_ids) or (key_id.lower() in agent_sort_ids)
+            in_official = in_sort or (model_id.lower() in tiered_ids) or (key_id.lower() in tiered_ids)
+            rec = bool(info.get('recommended')) or in_official
             if official_ids and not rec:
                 continue
             display_name = str(info.get('displayName') or model_id).strip()
@@ -393,11 +435,12 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
                 'display_name': display_name,
                 'group': grp,
                 'percentage': 100 if pct is None else pct,
+                'remaining_fraction': frac_val,
                 'reset_time': str(qinfo.get('resetTime') or ''),
                 'recommended': rec,
                 'in_agent_sorts': in_sort,
             })
-    models.sort(key=lambda m: (0 if m['group'] == 'gemini' else 1 if m['group'] == 'claude' else 2, not m['recommended'], m['id']))
+    models.sort(key=lambda m: (0 if m['group'] == 'gemini' else 1 if m['group'] == 'claude' else 2, not m['in_agent_sorts'], not m['recommended'], m['id']))
 
     buckets = []
     raw_groups = summary_json.get('groups') if isinstance(summary_json, dict) else None
@@ -415,14 +458,19 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
                 b_display = str(b.get('displayName') or '').strip()
                 raw_win = str(b.get('window') or b.get('refreshWindowLabel') or '').strip()
                 frac = b.get('remainingFraction')
-                if isinstance(frac, (int, float)):
-                    pct = max(0, min(100, int(round(float(frac) * 100.0))))
+                frac_val = float(frac) if isinstance(frac, (int, float)) else None
+                if frac_val is not None:
+                    pct = max(0, min(100, int(round(frac_val * 100.0))))
                 else:
                     pct = 0 if b.get('disabled') else 100
-                reset_time = str(b.get('resetTime') or '').strip()
+                raw_reset = str(b.get('resetTime') or '').strip()
                 label, norm_win = _format_bucket_label(g_key, g_display, bid, b_display, raw_win)
                 bucket_group = g_key if g_key in ('gemini', 'claude') else classify_model_group(bid, b_display)
-                needs_warmup = bool(pct >= 100 and not _parse_iso_future(reset_time) and not b.get('disabled'))
+                disabled = bool(b.get('disabled'))
+                is_placeholder = _is_sliding_placeholder_reset(norm_win, raw_reset, frac_val)
+                cycle_active = bool(not disabled and _parse_iso_future(raw_reset) and not is_placeholder)
+                reset_time = raw_reset if cycle_active else ''
+                needs_warmup = bool(not disabled and not cycle_active and pct >= 100)
                 buckets.append({
                     'id': bid or f'{bucket_group}-{norm_win}',
                     'group': bucket_group,
@@ -430,8 +478,10 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
                     'label': label,
                     'window': norm_win,
                     'percentage': pct,
+                    'remaining_fraction': frac_val,
                     'reset_time': reset_time,
-                    'disabled': bool(b.get('disabled')),
+                    'cycle_active': cycle_active,
+                    'disabled': disabled,
                     'needs_warmup': needs_warmup,
                 })
 
@@ -443,7 +493,11 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
                 continue
             worst = min(grp_models, key=lambda m: (m['percentage'], m['reset_time'] == ''))
             pct = worst['percentage']
-            reset_time = worst['reset_time']
+            frac_val = worst.get('remaining_fraction')
+            raw_reset = worst['reset_time']
+            is_placeholder = _is_sliding_placeholder_reset('5h', raw_reset, frac_val)
+            cycle_active = bool(_parse_iso_future(raw_reset) and not is_placeholder)
+            reset_time = raw_reset if cycle_active else ''
             buckets.append({
                 'id': f'{grp}-models',
                 'group': grp,
@@ -451,9 +505,11 @@ def parse_quota_payload(summary_json, models_json, tier='FREE', raw_tier='', pro
                 'label': label,
                 'window': '5h',
                 'percentage': pct,
+                'remaining_fraction': frac_val,
                 'reset_time': reset_time,
+                'cycle_active': cycle_active,
                 'disabled': False,
-                'needs_warmup': bool(pct >= 100 and not _parse_iso_future(reset_time)),
+                'needs_warmup': bool(not cycle_active and pct >= 100),
             })
 
     # Stable ordering: Gemini (5h then weekly) -> Claude/GPT (5h then weekly) -> other.
@@ -697,8 +753,11 @@ def _build_warmup_envelope(project_id, model_id, email, minimal_thinking=False):
     request_id = f'agent/{conv_id}/{int(time.time() * 1000)}/{traj_id}/1'
     ua_name, _ = resolve_account_fingerprint(email)
 
+    # Use a small but non-trivial output budget (64 tokens; 128 for thinking-required models)
+    # so Google's quota ledger commits a real deduction and locks the 5h/weekly reset window
+    # instead of treating a 1-token stub as 0 usage.
     gen_cfg = {
-        'maxOutputTokens': 64 if minimal_thinking else 1,
+        'maxOutputTokens': 128 if minimal_thinking else 64,
         'temperature': 0,
     }
     if minimal_thinking:
@@ -708,7 +767,7 @@ def _build_warmup_envelope(project_id, model_id, email, minimal_thinking=False):
         }
 
     inner = {
-        'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}],
+        'contents': [{'role': 'user', 'parts': [{'text': 'Please reply with OK and one brief sentence confirming readiness.'}]}],
         'systemInstruction': {
             'role': 'user',
             'parts': [{'text': 'You are Antigravity, a helpful assistant.'}],
@@ -726,6 +785,42 @@ def _build_warmup_envelope(project_id, model_id, email, minimal_thinking=False):
     if project_id:
         envelope['project'] = project_id
     return envelope
+
+
+def _group_cycle_locked(quota_data, group):
+    """Return True if the target group has an actually locked (billed) 5h quota cycle."""
+    buckets = [b for b in (quota_data or {}).get('buckets') or [] if b.get('group') == group]
+    five_h = [b for b in buckets if b.get('window') == '5h']
+    check_list = five_h or buckets
+    for b in check_list:
+        if b.get('cycle_active'):
+            return True
+        frac = b.get('remaining_fraction')
+        if isinstance(frac, (int, float)) and float(frac) < 0.999999 and _parse_iso_future(b.get('reset_time')):
+            return True
+    return False
+
+
+def _group_models_locked(quota_data, group):
+    """Return True if fetchAvailableModels also reflects a billed (<1.0) quota fraction for this group."""
+    for m in (quota_data or {}).get('models') or []:
+        if m.get('group') != group:
+            continue
+        frac = m.get('remaining_fraction')
+        if isinstance(frac, (int, float)) and float(frac) < 0.999999:
+            return True
+    return False
+
+
+def _has_stale_warmup_models(cached):
+    warmup = dict((cached or {}).get('warmup_models') or {})
+    for mid in warmup.values():
+        if not mid:
+            continue
+        low = str(mid).lower()
+        if _is_internal_model_enum(mid) or 'flash-lite' in low or 'tiered' in low:
+            return True
+    return False
 
 
 async def _send_single_warmup(client, bridge_url, access_token, user_agent, project_id, model_id, email):
@@ -803,14 +898,13 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
         if not probe.get('ok'):
             raise ValueError('绑定的代理节点不可用，已阻止预热请求避免改走直连')
 
-    # Ensure we have fresh model list & project_id so we never hit a retired or stale internal-enum model.
+    # Ensure we have fresh model list & project_id so we never hit a retired, internal-enum, or unbilled flash-lite model.
     cached = state.quotas.get(p_id) if isinstance(getattr(state, 'quotas', None), dict) else None
-    cached_warmup = dict((cached or {}).get('warmup_models') or {})
-    has_stale_enum = any(_is_internal_model_enum(mid) for mid in cached_warmup.values())
+    has_stale = _has_stale_warmup_models(cached)
     if (
         not cached
         or cached.get('status') != 'ready'
-        or has_stale_enum
+        or has_stale
         or (time.time() - float(cached.get('fetched_at') or 0)) > 300
     ):
         cached = await fetch_profile_quota(state, p_id)
@@ -859,8 +953,11 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
     if not target_groups:
         target_groups = [g for g in wanted_groups if g in FALLBACK_WARMUP_MODELS]
 
+    before_locked = {grp: _group_cycle_locked(cached, grp) for grp in target_groups}
     user_agent = await asyncio.to_thread(resolve_hub_user_agent, state.cfg)
     results = []
+    latest_quota = None
+
     async with OutboundProxy(proxy_url) as bridge, aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=25, sock_connect=10), trust_env=False
     ) as client:
@@ -872,34 +969,68 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
                 client, bridge.url, access_token, user_agent, ide_type, fallback_project=stored_project
             )
         for grp in target_groups:
+            latest_quota = None
             cand_list = list(warmup_candidates.get(grp) or [])
             primary = warmup_models.get(grp) or FALLBACK_WARMUP_MODELS[grp]
             if primary not in cand_list:
                 cand_list.insert(0, primary)
             res = None
-            for model_id in cand_list[:4]:
+            was_idle = not before_locked.get(grp, False)
+            for idx, model_id in enumerate(cand_list[:4]):
                 res = await _send_single_warmup(
                     client, bridge.url, access_token, user_agent, project_id, model_id, email
                 )
-                if res['ok'] or res['status'] not in (400, 404):
+                if not res['ok']:
+                    if res['status'] in (400, 404):
+                        continue
+                    break
+                # If this group was idle, verify Google actually locked the quota cycle instead of faking success.
+                if was_idle:
+                    if _WARMUP_VERIFY_DELAY > 0:
+                        await asyncio.sleep(_WARMUP_VERIFY_DELAY)
+                    try:
+                        latest_quota = await fetch_profile_quota(state, p_id)
+                    except Exception:
+                        latest_quota = None
+                    if latest_quota is not None and _group_cycle_locked(latest_quota, grp):
+                        res['verified'] = True
+                        if _group_models_locked(latest_quota, grp):
+                            res['message'] = '已触发计费并锁定重置周期'
+                        else:
+                            res['message'] = '已锁定配额周期（客户端模型列表可能稍后同步）'
+                        break
+                    # HTTP 200 returned, but the quota bucket still didn't start ticking; try next billed model.
+                    res['verified'] = False
+                    if idx + 1 < min(len(cand_list), 4):
+                        continue
+                    res['ok'] = False
+                    res['message'] = f'模型 {model_id} 返回 200，但未触发配额周期计时，预热未生效'
+                else:
+                    res['verified'] = True
+                    res['message'] = '已发送轻量预热（该组周期已在计时中）'
                     break
             res['group'] = grp
             results.append(res)
 
+    # Re-fetch final quota if not just refreshed during verification.
+    if latest_quota is None:
+        if _WARMUP_VERIFY_DELAY > 0 and any(r['ok'] for r in results):
+            await asyncio.sleep(min(_WARMUP_VERIFY_DELAY, 0.6))
+        try:
+            updated = await fetch_profile_quota(state, p_id)
+        except Exception:
+            updated = dict(cached)
+    else:
+        updated = latest_quota
+
     ok_count = sum(1 for r in results if r['ok'])
     parts = [f"{('Gemini' if r['group'] == 'gemini' else 'Claude/GPT')} {'✓' if r['ok'] else '✗'}" for r in results]
     summary_text = (
-        f"极少 Token 预热完成（{', '.join(parts)}），额度周期已刷新"
+        f"预热已生效并锁定周期（{', '.join(parts)}）"
         if ok_count == len(results) and results
-        else f"预热部分完成（{', '.join(parts)}）" if ok_count > 0
-        else f"预热失败（{results[0]['message'] if results else '无可用模型'}）"
+        else f"预热部分生效（{', '.join(parts)}）" if ok_count > 0
+        else f"预热未生效（{results[0]['message'] if results else '无可用模型'}）"
     )
-
-    # Re-fetch quota immediately so the newly triggered reset countdown appears right away.
-    try:
-        updated = await fetch_profile_quota(state, p_id)
-    except Exception:
-        updated = dict(cached)
     updated['last_warmup'] = {
         'at': time.time(),
         'ok': ok_count > 0,

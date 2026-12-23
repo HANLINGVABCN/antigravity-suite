@@ -108,6 +108,7 @@ def test_parse_quota_payload_normalizes_buckets_models_and_warmup_targets():
 def test_quota_and_warmup_api_endpoints_and_minimal_token_payload(tmp_path, monkeypatch):
     future_iso = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=4, minutes=59)).isoformat().replace('+00:00', 'Z')
     calls = []
+    claude_warmed = [False]
 
     async def fake_post_json(client, bridge_url, endpoints, access_token, user_agent, body):
         calls.append((endpoints[0], body, user_agent))
@@ -116,18 +117,24 @@ def test_quota_and_warmup_api_endpoints_and_minimal_token_payload(tmp_path, monk
         if 'retrieveUserQuotaSummary' in endpoints[0]:
             # Never allow Prod cloudcode-pa.googleapis.com for quota reads.
             assert all('daily-cloudcode-pa' in ep for ep in endpoints)
+            claude_bucket = (
+                {'bucketId': '3p-5h', 'window': '5h', 'remainingFraction': 0.998, 'resetTime': future_iso}
+                if claude_warmed[0]
+                else {'bucketId': '3p-5h', 'window': '5h', 'remainingFraction': 1.0, 'resetTime': ''}
+            )
             return 200, {
                 'groups': [
                     {'displayName': 'Gemini Models', 'buckets': [{'bucketId': 'gemini-5h', 'window': '5h', 'remainingFraction': 0.99, 'resetTime': future_iso}]},
-                    {'displayName': 'Claude and GPT models', 'buckets': [{'bucketId': '3p-5h', 'window': '5h', 'remainingFraction': 1.0, 'resetTime': ''}]},
+                    {'displayName': 'Claude and GPT models', 'buckets': [claude_bucket]},
                 ]
             }, endpoints[0]
         if 'fetchAvailableModels' in endpoints[0]:
             assert all('daily-cloudcode-pa' in ep for ep in endpoints)
             return 200, {
+                'agentModelSorts': [{'groups': [{'modelIds': ['gemini-4-carbon-low', 'claude-sonnet-4-6']}]}],
                 'models': {
-                    'gemini-3.8-flash-low': {'model': 'gemini-3.8-flash-low', 'recommended': True, 'quotaInfo': {'remainingFraction': 0.99, 'resetTime': future_iso}},
-                    'claude-sonnet-4-6': {'model': 'claude-sonnet-4-6', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
+                    'gemini-4-carbon-low': {'model': 'gemini-4-carbon-low', 'recommended': True, 'quotaInfo': {'remainingFraction': 0.99, 'resetTime': future_iso}},
+                    'claude-sonnet-4-6': {'model': 'claude-sonnet-4-6', 'recommended': True, 'quotaInfo': {'remainingFraction': 0.998 if claude_warmed[0] else 1.0, 'resetTime': future_iso if claude_warmed[0] else ''}},
                 }
             }, endpoints[0]
         return 404, 'not found', endpoints[0]
@@ -136,13 +143,15 @@ def test_quota_and_warmup_api_endpoints_and_minimal_token_payload(tmp_path, monk
 
     async def fake_send_warmup(client, bridge_url, access_token, user_agent, project_id, model_id, email):
         env = quota_service._build_warmup_envelope(project_id, model_id, email, minimal_thinking=False)
-        assert env['request']['generationConfig']['maxOutputTokens'] == 1
-        assert env['request']['contents'][0]['parts'][0]['text'] == 'hi'
+        assert env['request']['generationConfig']['maxOutputTokens'] == 64
         assert env['project'] == 'demo-proj'
         assert env['userAgent'] == 'antigravity'
         warmed.append(model_id)
-        return {'model': model_id, 'ok': True, 'status': 200, 'message': '已触发极少 Token 预热', 'duration_ms': 42}
+        if 'claude' in model_id:
+            claude_warmed[0] = True
+        return {'model': model_id, 'ok': True, 'status': 200, 'message': '已触发轻量预热', 'duration_ms': 42}
 
+    monkeypatch.setattr(quota_service, '_WARMUP_VERIFY_DELAY', 0)
     monkeypatch.setattr(quota_service, '_post_json_endpoints', fake_post_json)
     monkeypatch.setattr(quota_service, '_send_single_warmup', fake_send_warmup)
 
@@ -180,13 +189,14 @@ def test_quota_and_warmup_api_endpoints_and_minimal_token_payload(tmp_path, monk
                 assert warmed == ['claude-sonnet-4-6']
                 q2 = st.quotas[prof['id']]
                 assert q2['last_warmup']['ok'] is True
+                assert q2['last_warmup']['results'][0]['verified'] is True
 
                 # 3. Single-card explicit group warmup triggers requested Gemini group directly.
                 warmed.clear()
                 r3 = await client.post(base + '/__suite/api/profiles/warmup', json={'profile_id': prof['id'], 'group': 'gemini', 'force': True})
                 assert r3.status == 202
                 await st.quota_tasks[prof['id']]
-                assert warmed == ['gemini-3.8-flash-low']
+                assert warmed == ['gemini-4-carbon-low']
 
                 # 4. Invalid warmup group rejected with 400.
                 r4 = await client.post(base + '/__suite/api/profiles/warmup', json={'profile_id': prof['id'], 'group': 'invalid'})
@@ -227,25 +237,33 @@ def test_find_antigravity_shortcuts_uses_single_batch_reader_on_windows(tmp_path
 
 
 def test_parse_quota_payload_prefers_api_key_over_internal_enum_and_avoids_uberproxy_403_alarm(monkeypatch):
-    # Real fetchAvailableModels maps API model key -> internal MODEL_PLACEHOLDER_* / MODEL_GOOGLE_* enum.
+    # Real fetchAvailableModels maps API model key -> internal MODEL_PLACEHOLDER_* / MODEL_GOOGLE_* enum,
+    # and lists internal unbilled flash-lite aliases in tieredModelIds outside agentModelSorts.
     models_json = {
         'agentModelSorts': [{
             'displayName': 'Recommended',
             'groups': [{'modelIds': ['gemini-4-carbon-low', 'gemini-4-neon-high', 'claude-sonnet-5-5-low', 'claude-opus-5-5-low']}],
         }],
+        'tieredModelIds': {
+            'flashLite': ['gemini-3.5-flash-lite'],
+            'flash': ['gemini-3.8-flash-tiered'],
+        },
         'models': {
             'gemini-2.5-flash-lite': {'model': 'MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE', 'displayName': 'Gemini 3.5 Flash Lite', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
             'gemini-3.5-flash-lite': {'model': 'MODEL_PLACEHOLDER_M198', 'displayName': 'Gemini 3.5 Flash Lite', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
+            'gemini-3.8-flash-tiered': {'model': 'MODEL_PLACEHOLDER_M201', 'displayName': 'Gemini 3.8 Flash', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
             'gemini-4-carbon-low': {'model': 'MODEL_PLACEHOLDER_M438', 'displayName': 'Gemini 4 Carbon (Low)', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
+            'gemini-4-neon-high': {'model': 'MODEL_PLACEHOLDER_M532', 'displayName': 'Gemini 4 Neon (High)', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
             'claude-opus-5-5-low': {'model': 'MODEL_PLACEHOLDER_M400', 'displayName': 'Claude Opus 5.5 (Low)', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
             'claude-sonnet-5-5-low': {'model': 'MODEL_PLACEHOLDER_M403', 'displayName': 'Claude Sonnet 5.5 (Low)', 'recommended': True, 'quotaInfo': {'remainingFraction': 1.0}},
         },
     }
     parsed = quota_service.parse_quota_payload({}, models_json, tier='PRO', project_id='aicode-consumers')
-    # Must NEVER pick internal protobuf enums like MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE or MODEL_PLACEHOLDER_M400.
-    assert not parsed['warmup_models']['gemini'].startswith('MODEL_')
+    # Must NEVER pick internal protobuf enums OR unbilled flash-lite / tiered aliases outside agentModelSorts.
+    assert parsed['warmup_models']['gemini'] == 'gemini-4-carbon-low'
     assert parsed['warmup_models']['claude'] == 'claude-sonnet-5-5-low'
-    assert parsed['warmup_models']['gemini'] in ('gemini-3.5-flash-lite', 'gemini-4-carbon-low')
+    assert 'gemini-3.5-flash-lite' not in parsed['warmup_candidates']['gemini']
+    assert 'gemini-3.8-flash-tiered' not in parsed['warmup_candidates']['gemini']
     assert all(not mid.startswith('MODEL_') for mids in parsed['warmup_candidates'].values() for mid in mids)
 
     # ÜberProxy HTML 403 must never be reported as account banned or security verification.
@@ -285,4 +303,114 @@ def test_parse_quota_payload_prefers_api_key_over_internal_enum_and_avoids_uberp
         assert '404' in res_404['message']
 
     asyncio.run(run_checks())
+
+
+def test_sliding_placeholder_reset_is_not_treated_as_active_cycle():
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    full_7d_minus_5s = (now_utc + datetime.timedelta(days=7) - datetime.timedelta(seconds=5)).isoformat().replace('+00:00', 'Z')
+    full_5h_minus_5s = (now_utc + datetime.timedelta(hours=5) - datetime.timedelta(seconds=5)).isoformat().replace('+00:00', 'Z')
+    summary = {
+        'groups': [
+            {
+                'displayName': 'Gemini Models',
+                'buckets': [
+                    # Unbilled 1.0 fraction with full-window resetTime -> sliding placeholder, NOT active!
+                    {'bucketId': 'gemini-weekly', 'window': 'weekly', 'remainingFraction': 1.0, 'resetTime': full_7d_minus_5s},
+                    {'bucketId': 'gemini-5h', 'window': '5h', 'remainingFraction': 1.0, 'resetTime': full_5h_minus_5s},
+                ],
+            },
+            {
+                'displayName': 'Claude and GPT models',
+                'buckets': [
+                    # Billed (<1.0) even 5 seconds after warmup -> genuinely locked/active!
+                    {'bucketId': '3p-weekly', 'window': 'weekly', 'remainingFraction': 0.9995, 'resetTime': full_7d_minus_5s},
+                    {'bucketId': '3p-5h', 'window': '5h', 'remainingFraction': 0.9995, 'resetTime': full_5h_minus_5s},
+                ],
+            },
+        ]
+    }
+    parsed = quota_service.parse_quota_payload(summary, {}, tier='PRO')
+    by_id = {b['id']: b for b in parsed['buckets']}
+    assert by_id['gemini-weekly']['cycle_active'] is False
+    assert by_id['gemini-weekly']['needs_warmup'] is True
+    assert by_id['gemini-weekly']['reset_time'] == ''
+    assert by_id['gemini-5h']['cycle_active'] is False
+    assert by_id['gemini-5h']['needs_warmup'] is True
+    assert by_id['gemini-5h']['reset_time'] == ''
+
+    assert by_id['3p-weekly']['cycle_active'] is True
+    assert by_id['3p-weekly']['needs_warmup'] is False
+    assert by_id['3p-weekly']['reset_time'] == full_7d_minus_5s
+    assert by_id['3p-5h']['cycle_active'] is True
+    assert by_id['3p-5h']['needs_warmup'] is False
+    assert by_id['3p-5h']['reset_time'] == full_5h_minus_5s
+
+
+def test_warmup_verifies_real_cycle_lock_and_falls_back_or_reports_failure(tmp_path, monkeypatch):
+    future_iso = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=4, minutes=59)).isoformat().replace('+00:00', 'Z')
+    locked = [False]
+    tried = []
+
+    async def fake_post_json(client, bridge_url, endpoints, access_token, user_agent, body):
+        if 'loadCodeAssist' in endpoints[0]:
+            return 200, {'cloudaicompanionProject': 'demo-proj', 'paidTier': {'id': 'g1-pro-tier'}}, endpoints[0]
+        if 'retrieveUserQuotaSummary' in endpoints[0]:
+            bucket = (
+                {'bucketId': 'gemini-5h', 'window': '5h', 'remainingFraction': 0.998, 'resetTime': future_iso}
+                if locked[0]
+                else {'bucketId': 'gemini-5h', 'window': '5h', 'remainingFraction': 1.0, 'resetTime': ''}
+            )
+            return 200, {'groups': [{'displayName': 'Gemini Models', 'buckets': [bucket]}]}, endpoints[0]
+        if 'fetchAvailableModels' in endpoints[0]:
+            return 200, {
+                'agentModelSorts': [{'groups': [{'modelIds': ['gemini-4-carbon-low', 'gemini-4-hydrogen-low']}]}],
+                'models': {
+                    'gemini-4-carbon-low': {'model': 'gemini-4-carbon-low', 'recommended': True, 'quotaInfo': {'remainingFraction': 0.998 if locked[0] else 1.0, 'resetTime': future_iso if locked[0] else ''}},
+                    'gemini-4-hydrogen-low': {'model': 'gemini-4-hydrogen-low', 'recommended': True, 'quotaInfo': {'remainingFraction': 0.998 if locked[0] else 1.0, 'resetTime': future_iso if locked[0] else ''}},
+                },
+            }, endpoints[0]
+        return 404, 'not found', endpoints[0]
+
+    async def fake_send_only_second_locks(client, bridge_url, access_token, user_agent, project_id, model_id, email):
+        tried.append(model_id)
+        if model_id == 'gemini-4-hydrogen-low':
+            locked[0] = True
+        return {'model': model_id, 'ok': True, 'status': 200, 'message': 'ok', 'duration_ms': 20}
+
+    async def fake_send_never_locks(client, bridge_url, access_token, user_agent, project_id, model_id, email):
+        tried.append(model_id)
+        return {'model': model_id, 'ok': True, 'status': 200, 'message': 'ok', 'duration_ms': 20}
+
+    monkeypatch.setattr(quota_service, '_WARMUP_VERIFY_DELAY', 0)
+    monkeypatch.setattr(quota_service, '_post_json_endpoints', fake_post_json)
+
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        st = app['state']
+        prof = st.profiles.create_profile('VerifyAccount', '', 'user@gmail.com')
+        future_exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)).isoformat().replace('+00:00', 'Z')
+        atomic_json(
+            st.profiles.profile_dir(prof['id']) / 'store/jetski-standalone-oauth-token',
+            {'token': {'access_token': 'dummy-at', 'refresh_token': 'dummy-rt', 'expiry': future_exp}, 'id_token_email': 'user@gmail.com'},
+        )
+
+        # Case 1: First candidate returns HTTP 200 without locking -> falls back to second candidate -> succeeds!
+        monkeypatch.setattr(quota_service, '_send_single_warmup', fake_send_only_second_locks)
+        res1 = await quota_service.warmup_profile_quota(st, prof['id'], group='gemini', force=True)
+        assert tried == ['gemini-4-carbon-low', 'gemini-4-hydrogen-low']
+        assert res1['last_warmup']['ok'] is True
+        assert res1['last_warmup']['results'][0]['model'] == 'gemini-4-hydrogen-low'
+        assert res1['last_warmup']['results'][0]['verified'] is True
+
+        # Case 2: All candidates return HTTP 200 without locking -> honestly reports failure!
+        locked[0] = False
+        tried.clear()
+        st.quotas.clear()
+        monkeypatch.setattr(quota_service, '_send_single_warmup', fake_send_never_locks)
+        res2 = await quota_service.warmup_profile_quota(st, prof['id'], group='gemini', force=True)
+        assert tried == ['gemini-4-carbon-low', 'gemini-4-hydrogen-low']
+        assert res2['last_warmup']['ok'] is False
+        assert '未生效' in res2['last_warmup']['summary']
+
+    asyncio.run(scenario())
 

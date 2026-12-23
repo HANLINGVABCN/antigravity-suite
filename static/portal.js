@@ -58,27 +58,39 @@ let currentStatus = null;
             const cls = tier === 'ULTRA' ? 'tier-ultra' : tier === 'PRO' ? 'tier-pro' : tier === 'PLUS' ? 'tier-plus' : 'tier-free';
             return `<span class="tag-tier ${cls}">${escapeHtml(tier)}</span>`;
         }
-        function formatQuotaCountdown(isoTime, pct, needsWarmup) {
-            if (!isoTime) {
-                return needsWarmup || pct >= 100 ? { text: '未计时 · 可预热', idle: true } : { text: 'N/A', idle: false };
+        function formatQuotaCountdown(isoTime, pct, needsWarmup, windowType, cycleActive) {
+            if (!isoTime || cycleActive === false) {
+                if (windowType === 'weekly' && (needsWarmup || pct >= 100)) {
+                    return { text: '未计时 · 满7天', idle: true, title: '当前周配额尚未开始计时' };
+                }
+                return needsWarmup || pct >= 100
+                    ? { text: '未计时 · 可预热', idle: true, title: '当前周期尚未开始计时，可点击预热激活' }
+                    : { text: 'N/A', idle: false, title: '' };
             }
             const targetMs = Date.parse(isoTime);
-            if (!Number.isFinite(targetMs)) return { text: 'N/A', idle: false };
+            if (!Number.isFinite(targetMs)) return { text: 'N/A', idle: false, title: '' };
             const diffSec = Math.floor((targetMs - Date.now()) / 1000);
-            if (diffSec <= 0) return { text: '已重置', idle: true };
-            const days = Math.floor(diffSec / 86400);
-            const hours = Math.floor((diffSec % 86400) / 3600);
-            const mins = Math.floor((diffSec % 3600) / 60);
-            if (days > 0) return { text: `⏱ ${days}d ${hours}h`, idle: false };
-            if (hours > 0) return { text: `⏱ ${hours}h ${mins}m`, idle: false };
-            return { text: `⏱ ${Math.max(1, mins)}m`, idle: false };
+            if (diffSec <= 0) return { text: '已重置', idle: true, title: '重置时间已到，请刷新额度' };
+            const resetTitle = '重置时间：' + new Date(targetMs).toLocaleString();
+            const totalMins = Math.ceil(diffSec / 60);
+            const days = Math.floor(totalMins / 1440);
+            const hours = Math.floor((totalMins % 1440) / 60);
+            const mins = totalMins % 60;
+            if (days > 0) {
+                if (days === 6 && hours === 23 && mins > 0) {
+                    return { text: `⏱ 6d 23h ${mins}m`, idle: false, title: resetTitle };
+                }
+                return { text: `⏱ ${days}d ${hours}h`, idle: false, title: resetTitle };
+            }
+            if (hours > 0) return { text: `⏱ ${hours}h ${mins}m`, idle: false, title: resetTitle };
+            return { text: `⏱ ${Math.max(1, mins)}m`, idle: false, title: resetTitle };
         }
         function quotaMarkup(profile) {
             const q = currentStatus.quotas?.[profile.id];
             if (!q) return '';
             const busy = q.status === 'loading' || q.status === 'warming';
             const statusText = q.status === 'warming'
-                ? '🔥 正在发送极少 Token 预热并刷新额度…'
+                ? '🔥 正在预热并校验周期锁定…'
                 : q.status === 'loading'
                     ? '⏳ 正在通过绑定网络查询实时额度…'
                     : q.fetched_at
@@ -88,16 +100,16 @@ let currentStatus = null;
             const gridHtml = buckets.length > 0 ? `<div class="quota-grid">${buckets.map(b => {
                 const pct = Math.max(0, Math.min(100, Number(b.percentage ?? 0)));
                 const level = pct < 20 ? 'low' : pct < 50 ? 'mid' : 'high';
-                const cd = formatQuotaCountdown(b.reset_time, pct, b.needs_warmup);
+                const cd = formatQuotaCountdown(b.reset_time, pct, b.needs_warmup, b.window, b.cycle_active);
                 const canWarmGroup = b.window === '5h' && (b.group === 'gemini' || b.group === 'claude');
                 const miniWarm = canWarmGroup
-                    ? `<button type="button" class="quota-mini-btn" onclick="warmupProfile('${profile.id}','${b.group}')" title="仅向 ${escapeHtml(b.label)} 发送极少 Token 预热以刷新周期" ${busy ? 'disabled' : ''}>预热</button>`
+                    ? `<button type="button" class="quota-mini-btn" onclick="warmupProfile('${profile.id}','${b.group}')" title="仅向 ${escapeHtml(b.label)} 发送轻量预热并校验周期开始计时" ${busy ? 'disabled' : ''}>预热</button>`
                     : '';
                 return `<div class="quota-item">
                     <div class="quota-row">
                         <span class="quota-label">${escapeHtml(b.label || b.id)}</span>
                         <span class="quota-right">
-                            <span class="quota-reset ${cd.idle ? 'idle' : ''}">${escapeHtml(cd.text)}</span>
+                            <span class="quota-reset ${cd.idle ? 'idle' : ''}" title="${escapeHtml(cd.title || '')}">${escapeHtml(cd.text)}</span>
                             <span class="quota-pct ${level}">${pct}%</span>
                             ${miniWarm}
                         </span>

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.6 — 2026-12-23
+
+- **修复配额预热未真实锁住重置周期、以及查额度将未计时占位时间误显为 `6d 23h` 的问题**：
+  - [quota_service.py](quota_service.py)：将 `agentModelSorts` 正式计费模型与 `tieredModelIds` 内部轻量别名分离，不再误选 `gemini-3.5-flash-lite` / `gemini-3.8-flash-tiered` 等未计入 Gemini 配额桶的模型，改为严格优先正式轻量档位（如 `gemini-4-carbon-low`、`claude-sonnet-5-5-low`），并自动刷新残留旧选模缓存。
+  - [quota_service.py](quota_service.py)：将预热请求输出预算从易被忽略的 `1` token 提升至轻量 `64` token（thinking 模型回退 `128`），预热后等待入账并重新查询校验 `remaining_fraction < 1.0` 与 `reset_time` 锁定；若上游返回 200 但周期未启动，自动尝试同组下一个候选模型，全部未锁定则诚实报「预热未生效」而不再假报成功。
+  - [quota_service.py](quota_service.py)、[static/portal.js](static/portal.js)：过滤 `remainingFraction == 1.0` 且贴近满 5H/7D 窗口的未锁定滑动占位时间，周配额未计时直接标示「未计时 · 满7天」；已锁定倒计时改为按分钟向上取整并保留具体重置时间提示，避免刚启动周期就被向下截断显示成 `6d 23h`。
+
 ## 0.13.5 — 2026-12-22
 
 - **优化项目自动更新体验：更新控制中心期间保持反重力运行不中断、实时进度条与安装包加速**：
