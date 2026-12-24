@@ -564,22 +564,25 @@ def test_windows_update_preserves_running_antigravity_on_exit_and_adopts_on_rest
 
 
 def test_download_progress_reporter_records_percent_bytes_and_speed(tmp_path):
-    app = create_app(config(tmp_path), supervisor=FakeSupervisor())
-    updater = app['state'].updater
-    status_file = tmp_path / 'updates' / 'status.json'
-    plan = dict(job_id='dl1', version='99.0.0', started_at=time.time(), state_file=str(status_file))
-    report = updater._make_download_reporter(plan, 'Windows 更新包')
-    report(5 * 1024 * 1024, 10 * 1024 * 1024)
-    st = json.loads(status_file.read_text(encoding='utf-8'))
-    assert st['phase'] == 'downloading'
-    assert st['progress_percent'] == 50
-    assert st['downloaded_bytes'] == 5 * 1024 * 1024
-    assert st['total_bytes'] == 10 * 1024 * 1024
-    assert st['speed_bps'] > 0
-    assert '50%' in st['message']
-    report(10 * 1024 * 1024, 10 * 1024 * 1024)
-    st2 = json.loads(status_file.read_text(encoding='utf-8'))
-    assert st2['progress_percent'] == 100
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        updater = app['state'].updater
+        status_file = tmp_path / 'updates' / 'status.json'
+        plan = dict(job_id='dl1', version='99.0.0', started_at=time.time(), state_file=str(status_file))
+        report = updater._make_download_reporter(plan, 'Windows 更新包')
+        report(5 * 1024 * 1024, 10 * 1024 * 1024)
+        st = json.loads(status_file.read_text(encoding='utf-8'))
+        assert st['phase'] == 'downloading'
+        assert st['progress_percent'] == 50
+        assert st['downloaded_bytes'] == 5 * 1024 * 1024
+        assert st['total_bytes'] == 10 * 1024 * 1024
+        assert st['speed_bps'] > 0
+        assert '50%' in st['message']
+        report(10 * 1024 * 1024, 10 * 1024 * 1024)
+        st2 = json.loads(status_file.read_text(encoding='utf-8'))
+        assert st2['progress_percent'] == 100
+
+    asyncio.run(scenario())
 
 
 def test_windows_installer_script_uses_fast_decompression_and_skips_redundant_run_tasks_on_relaunch():
