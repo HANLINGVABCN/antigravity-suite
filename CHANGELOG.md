@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.7 — 2026-12-25
+
+- **移除「开机默认」配置功能，永远保持并自启当前所选账号**：
+  - [config.py](config.py)、[server.py](server.py)、[native_control.py](native_control.py)、[update_worker.py](update_worker.py)、[windows_app.py](windows_app.py)、[windows_overlay.py](windows_overlay.py)：删除 `default_profile_id` 与 `/__suite/api/profiles/set-default` 接口，加载旧配置时自动清理遗留字段；自启与启动按钮统一跟随当前选中的 `active_profile_id`。
+  - [static/portal.js](static/portal.js)、[static/portal.css](static/portal.css)、[static/core-toggle.js](static/core-toggle.js)：移除卡片「开机默认」标签与「设为开机默认 / 取消默认」按钮。
+- **代理编辑弹窗新增「链接 ↔ 表单」双向转换工具条**：
+  - [static/portal.html](static/portal.html)、[static/portal.css](static/portal.css)、[static/portal.js](static/portal.js)、[static/proxy-editor.js](static/proxy-editor.js)：在链接输入框与下方表单之间增加 `↓ 链接转表单`、`↑ 表单转链接` 双向转换按钮及说明注释，编辑已有节点粘贴新链接或改字段后一键同步，彻底解决因上下不一致导致无法保存的问题。
+- **适配 Antigravity v2.43.1 并修复 Linux root 模式下本体误报未安装**：
+  - [platform_support/fs.py](platform_support/fs.py)、[discovery.py](discovery.py)、[core_installer.py](core_installer.py)、[server.py](server.py)：修复 `managed_dir` 透传缺失，新增精确的属主/权限不信任诊断信息，明确指出具体不合规路径而不误报「未安装」。
+  - [desktop_guard.py](desktop_guard.py)、[logout_protection.py](logout_protection.py)、[static/native-main.js](static/native-main.js)、[static/client-transform.js](static/client-transform.js)：适配 Antigravity v2.40/v2.43.1 主进程本地守护通信与新版多行登录态拦截格式。
+
 ## 0.13.6 — 2026-12-23
 
 - **修复配额预热未真实锁住重置周期、以及查额度将未计时占位时间误显为 `6d 23h` 的问题**：
