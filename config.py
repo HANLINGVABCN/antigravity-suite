@@ -45,7 +45,7 @@ def default_config(data_dir=None):
     return dict(listen_host='127.0.0.1', listen_port=18888, auth_user='admin',
                auth_password_hash='', session_secret=secrets.token_hex(32),
                mfa_enabled=False,mfa_secret='',mfa_recovery_hashes=[],mfa_last_counter=-1,
-               default_profile_id=None, active_profile_id=None,
+               active_profile_id=None,
                antigravity_bin=existing, display_num='' if IS_WINDOWS else ':99',
                runtime_home=str(data_dir / 'runtime-home'), profiles_dir=str(data_dir / 'profiles'),
                backend_scheme='https', backend_verify_tls=False, trusted_proxy=False,
@@ -81,6 +81,7 @@ def load_config(data_dir=None):
         if 'profiles_dir' not in saved and (SUITE_DIR / 'profiles').is_dir():
             cfg['profiles_dir'] = str(SUITE_DIR / 'profiles')
     cfg.setdefault('data_dir', str(target_dir))
+    cfg.pop('default_profile_id', None)
     old_password = cfg.pop('auth_pass', '')
     if cfg.get('mfa_enabled') and not cfg.get('mfa_secret'):raise ValueError('验证器配置损坏：缺少密钥，请恢复私有备份')
     if not cfg['auth_password_hash']:

@@ -308,17 +308,6 @@ main { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); align
     background:rgba(153,27,27,.45);
     border-color:rgba(248,113,113,.55);
 }
-
-.tag-default {
-    display:inline-block;
-    padding:2px 7px;
-    background:rgba(245,158,11,.15);
-    border:1px solid rgba(251,191,36,.38);
-    color:#fde68a;
-    border-radius:6px;
-    font-size:11px;
-    font-weight:600;
-}
 .tag-tier {
     display:inline-block;
     padding:2px 7px;

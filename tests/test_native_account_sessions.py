@@ -23,7 +23,7 @@ def setup(tmp_path):
     atomic_json(manager.profile_dir(a['id'])/'store/jetski-standalone-oauth-token',token)
     atomic_json(home/'.gemini/jetski-standalone-oauth-token',token)
     manager.native_runtime.associate(a['id'],manager.native_runtime.installations[0]);manager.bind_home(a['id'])
-    state.active=state.loaded=a['id'];state.native_runtime_proxy_id='node-A';state.cfg['default_profile_id']=a['id']
+    state.active=state.loaded=a['id'];state.native_runtime_proxy_id='node-A'
     state.request_detection=lambda identifier:None
     return state,a,home
 
@@ -38,7 +38,6 @@ def test_logout_detaches_runtime_and_preserves_saved_account_name_id_credentials
         assert state.active is None and state.loaded is None and state.cfg['native_logged_out']
         assert manager.get_profile(a['id'])==original and store.read_bytes()==saved
         assert state.status()['native_session']['state']=='logged_out'
-        assert state.cfg['default_profile_id']==a['id']
     asyncio.run(scenario())
 
 

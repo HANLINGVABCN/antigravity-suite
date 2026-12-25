@@ -307,7 +307,7 @@ class FloatingOverlay:
         else:
             def _start():
                 try:
-                    target = st.active or st.cfg.get('default_profile_id')
+                    target = st.active
                     if target:
                         st.request_start(target)
                     else:

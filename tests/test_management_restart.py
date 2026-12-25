@@ -47,12 +47,12 @@ def test_restart_api_authorization_idempotence_and_plan_does_not_share_password(
     asyncio.run(scenario())
 
 
-def test_restart_running_profile_resumes_it_without_changing_the_default(tmp_path,monkeypatch):
-    cfg=config(tmp_path);atomic_json(tmp_path/'config.json',cfg);monkeypatch.setattr('restart_worker.time.sleep',lambda seconds:None)
+def test_restart_running_profile_resumes_it_without_changing_active_profile(tmp_path,monkeypatch):
+    cfg=config(tmp_path);cfg['active_profile_id']='a'*32;atomic_json(tmp_path/'config.json',cfg);monkeypatch.setattr('restart_worker.time.sleep',lambda seconds:None)
     plan=dict(data=str(tmp_path),controller=dict(kind='fixture'),version='0.9.2',job_id='dummy',started_at=time.time(),state_file=str(tmp_path/'status.json'),old_port=18888,old_host='127.0.0.1',resume_profile_id='a'*32)
     calls=[]
     run_restart(plan,service=lambda spec,action:calls.append(action),health=lambda plan,version:None)
     after=json.loads((tmp_path/'config.json').read_text(encoding='utf-8'))
-    assert after['restart_resume_profile_id']=='a'*32 and after['default_profile_id']==cfg['default_profile_id']
+    assert after['restart_resume_profile_id']=='a'*32 and after['active_profile_id']=='a'*32
     assert json.loads((tmp_path/'status.json').read_text(encoding='utf-8'))['phase']=='success'
     assert calls==['stop','start']

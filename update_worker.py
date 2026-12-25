@@ -65,7 +65,7 @@ def security_snapshot(data):
     return dict(auth={k:cfg.get(k) for k in keys},
         profiles=sorted((p['id'],p.get('proxy_id'),p.get('created_at')) for p in profiles),
         proxies=hashlib.sha256(nodes.read_bytes()).hexdigest() if nodes.is_file() else None,
-        host=cfg['listen_host'],port=cfg['listen_port'],default=cfg.get('default_profile_id'))
+        host=cfg['listen_host'],port=cfg['listen_port'],active=cfg.get('active_profile_id'))
 
 
 def check_running(plan,expected):

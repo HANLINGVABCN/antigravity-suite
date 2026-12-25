@@ -136,7 +136,7 @@ def test_api_replace_requires_confirmation_and_preserves_selected_login(tmp_path
     async def scenario():
         archive=package(tmp_path)
         supervisor=FakeSupervisor();app=create_app(config(tmp_path/'target'),supervisor=supervisor);state=app['state']
-        existing=state.profiles.create_profile('Existing');state.active=existing['id']
+        existing=state.profiles.create_profile('Existing');state.active=existing['id'];state.cfg['engine_stopped']=True
         history(state.profiles.history.root,'old')
         runner,port=await start(app);url='http://127.0.0.1:'+str(port)
         async def preview(client):

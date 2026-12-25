@@ -373,7 +373,7 @@ def build_tray_icon(server_thread, cfg, overlay=None, portal_window=None, on_qui
         else:
             def _start():
                 try:
-                    target = st.active or st.cfg.get('default_profile_id')
+                    target = st.active
                     if target:
                         st.request_start(target)
                     else:

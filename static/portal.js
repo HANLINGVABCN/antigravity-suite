@@ -354,7 +354,6 @@ let currentStatus = null;
                     const quotaLoading = quotaState === 'loading';
                     const quotaWarming = quotaState === 'warming';
                     const quotaBusy = quotaLoading || quotaWarming;
-                    const isDef = currentStatus.default_profile_id === p.id;
                     const boundProxy = (currentStatus.proxies || []).find(px => px.id === p.proxy_id);
                     const launchLabel = isStarting ? '启动中…' : isCur ? '启动' : '切换并启动';
                     const launchDisabled = isStarting || Boolean(currentStatus.starting_profile_id);
@@ -376,7 +375,6 @@ let currentStatus = null;
                                 ${escapeHtml(p.name)}
                                 ${tierBadgeMarkup(p)}
                                 ${statePill}
-                                ${isDef ? '<span class="tag-default">开机默认</span>' : ''}
                             </div>
                             <div class="card-email">
                                 ${p.email ? '📧 ' + escapeHtml(p.email) : '未登录'}
@@ -394,7 +392,6 @@ let currentStatus = null;
                             <button class="btn btn-warmup" data-warmup-id="${p.id}" onclick="warmupProfile('${p.id}')" title="发送极少 Token 请求启动/刷新该账号的额度重置周期（走该账号绑定代理）" ${quotaBusy ? 'disabled' : ''}>${quotaWarming ? '预热中…' : '🔥 预热周期'}</button>
                             <button class="btn btn-secondary" onclick="detectProfile('${p.id}')" ${detecting ? 'disabled' : ''}>${detecting ? '检测中…' : '检测'}</button>
                             <button class="btn btn-secondary" onclick="openEditModal('${p.id}')">📝 详情与编辑</button>
-                            <button class="btn btn-secondary" onclick="toggleDefault('${p.id}')">${isDef ? '取消默认' : '⭐️ 设为开机默认'}</button>
                             <button class="btn btn-secondary" onclick="exportProfile('${p.id}')">📤 导出</button>
                             ${isCur?`<button class="btn btn-danger" id="btn-exit-session" data-exit-profile="${p.id}" onclick="exitCurrentSession('${p.id}')" ${currentStatus.busy||currentStatus.starting_profile_id||['queued','saving','opening'].includes(currentStatus.exit_state?.phase)?'disabled':''}>${['queued','saving','opening'].includes(currentStatus.exit_state?.phase)?'正在退出…':'退出配置'}</button>`:''}
                             <button class="btn btn-danger" onclick="deleteProfile('${p.id}')">🗑️ 删除</button>
@@ -1051,17 +1048,6 @@ let currentStatus = null;
             } catch(e) {
                 alert("请求异常: " + e.message);
             }
-        }
-
-        async function toggleDefault(id) {
-            const isCurrentlyDefault = currentStatus.default_profile_id === id;
-            const targetId = isCurrentlyDefault ? null : id;
-            await fetch("/__suite/api/profiles/set-default", {
-                method: "POST",
-                headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({ profile_id: targetId })
-            });
-            fetchStatus();
         }
 
         async function deleteProfile(id) {

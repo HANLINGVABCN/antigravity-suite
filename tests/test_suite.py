@@ -41,7 +41,7 @@ def config(tmp):
     return dict(data_dir=str(tmp), profiles_dir=str(tmp/'profiles'), runtime_home=str(tmp/'home'),
                 antigravity_bin='/missing-test-binary', display_num=':98',
                 auth_user='admin', auth_password_hash=hash_password(PASSWORD),session_secret=secrets.token_hex(32),
-                active_profile_id=None, default_profile_id=None,listen_host='127.0.0.1',listen_port=18888,
+                active_profile_id=None, listen_host='127.0.0.1',listen_port=18888,
                 cookie_secure='auto',trusted_proxy=False,backend_scheme='http',backend_verify_tls=False,
                 oauth_client_id='example.apps.googleusercontent.com',
                 core_deb_url='https://storage.googleapis.com/test.deb')
@@ -293,6 +293,7 @@ def test_shutdown_does_not_overwrite_unloaded_profile(tmp_path):
         token=manager.profile_dir(p['id'])/'store/jetski-standalone-oauth-token'
         token.write_text('must-survive')
         cfg['active_profile_id']=p['id']
+        cfg['engine_stopped']=True
         app=create_app(cfg,profile_mgr=manager,supervisor=FakeSupervisor())
         runner,_=await start(app)
         await runner.cleanup()

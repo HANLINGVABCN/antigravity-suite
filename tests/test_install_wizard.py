@@ -19,7 +19,7 @@ def existing_config(tmp_path):
     cfg = default_config(tmp_path)
     cfg.update(listen_port=19999, auth_user='my-admin', auth_password_hash=hash_password('recently-changed-password'),
                mfa_enabled=True, mfa_secret='JBSWY3DPEHPK3PXP', mfa_recovery_hashes=['private-test-recovery-hash'],
-               mfa_last_counter=123, active_profile_id='fixed-profile-id', default_profile_id='fixed-profile-id')
+               mfa_last_counter=123, active_profile_id='fixed-profile-id')
     atomic_json(tmp_path/'config.json',cfg)
     atomic_json(tmp_path/'profiles.json',[dict(id='fixed-profile-id',proxy_id='fixed-node-id')])
     atomic_json(tmp_path/'proxies.json',[dict(id='fixed-node-id',name='node')])

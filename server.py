@@ -141,7 +141,7 @@ class SuiteState:
                 if not self.active and imported:
                     self.active=imported[0];self.persist()
                 for identifier in imported:
-                    if identifier!=self.cfg.get('default_profile_id'):self.request_detection(identifier)
+                    if identifier!=self.active:self.request_detection(identifier)
             await self.observe_runtime()
             await self.sync_native_login()
 
@@ -695,7 +695,7 @@ class SuiteState:
         running=bool(self.supervisor.process and self.supervisor.process.poll() is None)
         if not running:port=None
         return dict(active_profile=p,active_profile_id=self.active,active_proxy=px,engine_running=running,
-                    default_profile_id=self.cfg.get('default_profile_id'),antigravity_ready=bool(port),
+                    antigravity_ready=bool(port),
                     antigravity_port=port,active_port=port,busy=self.busy,last_error=self.last_error,
                     starting_profile_id=self.starting_profile_id,diagnostics=self.diagnostics,
                     quotas=self.quotas,
@@ -876,7 +876,6 @@ async def api(request):
                 if s.quotas.pop(p_id,None) is not None:
                     from quota_service import save_quota_cache
                     save_quota_cache(s.data,s.quotas)
-                if s.cfg.get('default_profile_id')==p_id: s.cfg['default_profile_id']=None
                 s.persist()
             return ok()
     if path=='profiles/capture-native' and method=='POST':
@@ -916,11 +915,6 @@ async def api(request):
         force=bool(d.get('force',True))
         s.request_warmup(pid,group=group,force=force)
         return web.json_response(dict(ok=True,status='warming',profile_ids=[pid]),status=202)
-    if path=='profiles/set-default' and method=='POST':
-        p=d.get('profile_id')
-        if p: s.profiles.profile_dir(p)
-        async with s.lock: s.cfg['default_profile_id']=p; s.persist()
-        return ok(default_profile_id=p)
     if path=='profiles/detail' and method=='GET':
         p_id=request.query.get('id'); folder=s.profiles.profile_dir(p_id)
         files=[dict(path=str(p.relative_to(folder/'store')).replace('\\','/'),size=p.stat().st_size) for p in (folder/'store').rglob('*') if p.is_file() and not p.is_symlink()]
@@ -1185,8 +1179,8 @@ async def api(request):
         s.request_start(s.active,restart=True)
         return web.json_response(dict(ok=True,status='starting'),status=202)
     if path=='system/start' and method=='POST':
-        if s.cfg.get('native_logged_out') or (not s.active and not s.cfg.get('default_profile_id')):s.request_open_login()
-        else:s.request_start(s.active or s.cfg.get('default_profile_id'))
+        if s.cfg.get('native_logged_out') or not s.active:s.request_open_login()
+        else:s.request_start(s.active)
         return web.json_response(dict(ok=True,status='starting'),status=202)
     if path=='system/focus' and method=='POST':
         proc=s.supervisor.process
@@ -1393,14 +1387,15 @@ async def resources(app):
             resumed=s.cfg.pop('restart_resume_profile_id',None)
             if resumed:s.persist()
             if s.cfg.get('engine_stopped') and not resumed:return
-            target=resumed or s.cfg.get('default_profile_id')
+            target=resumed or s.active
+            if target and not s.profiles.get_profile(target):return
             common=s.profiles.native_runtime
             migrate=bool(common.selected and target and (not common.binding or common.binding['profile_id']!=target))
             running_adopted=bool(s.supervisor.process and s.supervisor.process.poll() is None)
             if target and ((not s.supervisor.active_port and not running_adopted) or migrate):
                 s.request_start(target,restart=migrate)
-        except Exception as e: s.last_error=str(e); logging.error('默认档案启动失败：%s',e)
-    if s.cfg.get('default_profile_id') or s.cfg.get('restart_resume_profile_id'): boot=asyncio.create_task(autoboot())
+        except Exception as e: s.last_error=str(e); logging.error('自动启动当前档案失败：%s',e)
+    if s.active or s.cfg.get('restart_resume_profile_id'): boot=asyncio.create_task(autoboot())
     elif s.cfg.get('login_environment'):boot=asyncio.create_task(autoboot())
     yield
     s.discovery_running=False

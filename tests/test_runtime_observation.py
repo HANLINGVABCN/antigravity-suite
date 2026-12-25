@@ -85,10 +85,10 @@ def test_runtime_check_does_not_mark_intentional_restart_as_manual_close(tmp_pat
     asyncio.run(scenario())
 
 
-def test_stopped_root_redirects_to_panel_and_never_starts_default_profile(tmp_path):
+def test_stopped_root_redirects_to_panel_and_never_starts_active_profile(tmp_path):
     async def scenario():
         cfg=config(tmp_path);app=create_app(cfg,supervisor=FakeSupervisor());state=app['state']
-        profile=state.profiles.create_profile('default');state.cfg['default_profile_id']=profile['id'];state.cfg['engine_stopped']=True
+        profile=state.profiles.create_profile('saved');state.active=profile['id'];state.cfg['active_profile_id']=profile['id'];state.cfg['engine_stopped']=True
         runner,port=await start(app);url='http://127.0.0.1:'+str(port)
         try:
             async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as client:
@@ -100,6 +100,43 @@ def test_stopped_root_redirects_to_panel_and_never_starts_default_profile(tmp_pa
                 assert state.supervisor.events==[]
         finally:await runner.cleanup()
     asyncio.run(scenario())
+
+
+def test_autoboot_always_follows_selected_active_profile_and_strips_legacy_default(tmp_path):
+    from config import atomic_json, load_config
+    async def scenario():
+        cfg=config(tmp_path)
+        cfg['default_profile_id']='legacy-default-id'
+        atomic_json(tmp_path/'config.json',cfg)
+        loaded=load_config(tmp_path)
+        assert 'default_profile_id' not in loaded
+
+        app=create_app(loaded,supervisor=FakeSupervisor());state=app['state']
+        first=state.profiles.create_profile('first')
+        second=state.profiles.create_profile('second')
+        state.active=second['id'];state.cfg['active_profile_id']=second['id']
+        state.cfg['default_profile_id']=first['id']
+        runner,port=await start(app);url='http://127.0.0.1:'+str(port)
+        try:
+            for _ in range(100):
+                if state.launch_task is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert state.launch_task is not None
+            await state.launch_task
+            assert state.active==second['id']
+            assert state.loaded==second['id']
+            async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as client:
+                await login(client,url)
+                st=await (await client.get(url+'/__suite/api/status')).json()
+                assert 'default_profile_id' not in st
+                assert st['active_profile_id']==second['id']
+                resp=await client.post(url+'/__suite/api/profiles/set-default',json={'profile_id':first['id']})
+                assert resp.status==404
+        finally:await runner.cleanup()
+    asyncio.run(scenario())
+    portal_js=(Path(__file__).resolve().parents[1]/'static/portal.js').read_text(encoding='utf-8')
+    assert '开机默认' not in portal_js and 'toggleDefault' not in portal_js
 
 
 @pytest.mark.skipif(os.name=='nt',reason='Linux native-user process environment')
