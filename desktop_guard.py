@@ -14,6 +14,13 @@ from platform_support.fs import ensure_private_dir
 MARKER="/* antigravity-suite-native-guard-v1 */"
 PRELOAD_END="/* antigravity-suite-native-preload-end */"
 WINDOW_HOOK="require('./suite-native-main.js').registerWindow(win, url);"
+WINDOW_ANCHORS=(b'void win.loadURL(url);',b'await win.loadURL(url);')
+
+
+def _find_window_anchor(utils):
+    if any(utils.count(anchor)>1 for anchor in WINDOW_ANCHORS):return None
+    matched=[anchor for anchor in WINDOW_ANCHORS if utils.count(anchor)==1]
+    return matched[0] if len(matched)==1 else None
 
 
 def read_archive(path):
@@ -92,9 +99,10 @@ def install(binary,data_dir,engine_running=False):
     if not archive.is_file():return dict(installed=False,reason='未发现可兼容的原生客户端资源')
     header,files=read_archive(archive);required=payloads()
     main=files.get('dist/main.js',b'');preload=files.get('dist/preload.js',b'');utils=files.get('dist/utils.js',b'')
-    if not main or not preload or b'require("electron")' not in main or b'contextBridge.exposeInMainWorld' not in preload:
+    if not main or not preload or (b'require("electron")' not in main and b"require('electron')" not in main) or b'contextBridge.exposeInMainWorld' not in preload:
         return dict(installed=False,reason='原生客户端入口不兼容，暂不能覆盖桌面退出')
-    if utils.count(b'void win.loadURL(url);')!=1:return dict(installed=False,reason='原生窗口入口不兼容，暂不能覆盖桌面退出')
+    window_anchor=_find_window_anchor(utils)
+    if window_anchor is None:return dict(installed=False,reason='原生窗口入口不兼容，暂不能覆盖桌面退出')
     new_preload=inline_preload(preload)
     if MARKER.encode() in main and preload==new_preload and WINDOW_HOOK.encode() in utils and all(files.get(name)==content for name,content in required.items()):
         return dict(installed=True,archive=str(archive))
@@ -116,7 +124,12 @@ def install(binary,data_dir,engine_running=False):
         offset=len(b'"use strict";') if main.startswith(b'"use strict";') else 0
         files['dist/main.js']=main[:offset]+b'\n'+prefix+main[offset:]
     files['dist/preload.js']=new_preload
-    if WINDOW_HOOK.encode() not in utils:files['dist/utils.js']=utils.replace(b'void win.loadURL(url);',WINDOW_HOOK.encode()+b'\n    void win.loadURL(url);',1)
+    if WINDOW_HOOK.encode() not in utils:
+        pos=utils.index(window_anchor)
+        line_start=utils.rfind(b'\n',0,pos)+1
+        indent=utils[line_start:pos]
+        if any(byte not in (32,9) for byte in indent):indent=b'    '
+        files['dist/utils.js']=utils[:pos]+WINDOW_HOOK.encode()+b'\n'+indent+utils[pos:]
     files.update(required)
     blob=encode_archive(header,files)
     fd,tmp=tempfile.mkstemp(dir=archive.parent,prefix='.suite-native-')

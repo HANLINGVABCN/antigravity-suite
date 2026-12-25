@@ -51,7 +51,7 @@ def test_discovery_finds_existing_configuration_without_copying_credentials(tmp_
     token.write_text(json.dumps({'token':{'refresh_token':'dummy-token'},'id_token_email':'local@example.com'}))
     raw=token.read_bytes();proc=tmp_path/'proc';proc.mkdir()
     original=discovery.validate_binary
-    monkeypatch.setattr(discovery,'validate_binary',lambda p:original(p,check_libraries=False))
+    monkeypatch.setattr(discovery,'validate_binary',lambda p,**kw:original(p,check_libraries=False,**kw))
     cfg=config(data);cfg['antigravity_bin']=str(tmp_path/'missing')
     found=discover(cfg,proc_root=proc,home_candidates=[home],binary_candidates=[binary])
     assert found['binary']==str(binary.resolve()) and len(found['configurations'])==1

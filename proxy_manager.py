@@ -142,7 +142,7 @@ class ProxyManager:
             return value
         labels=dict(name='节点名称',protocol='协议',host='地址',port='端口',username='用户名',password='密码')
         conflicts=[labels[key] for key in checked if comparable(key,normalized[key])!=comparable(key,linked[key])]
-        if conflicts:raise ValueError('保存失败：节点链接与下方字段不一致（'+ '、'.join(conflicts)+'）。请改成一致，或清空链接后只用下方字段。')
+        if conflicts:raise ValueError('保存失败：节点链接与下方字段不一致（'+ '、'.join(conflicts)+'）。请点击中间上下箭头同步转换，或清空链接后只用下方字段。')
 
     def add_from_input(self, fields):
         allowed={'name','protocol','host','port','username','password','link'}

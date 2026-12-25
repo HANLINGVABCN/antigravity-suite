@@ -86,8 +86,15 @@
                 <p style="font-size:12px;color:var(--text-sub);margin-bottom:12px;">修改名称、地址或认证不会改变 ID，也不会解除配置绑定。当前 IDE 正在使用此节点时，修改连接信息前需先停止 IDE。</p>
             </div>
 <div class="form-group"><label id="proxy-links-label" for="proxy-links">节点链接（每行一个）</label><textarea class="form-control" id="proxy-links" rows="3" placeholder="http://账号:密码@地址:端口#备注&#10;socks5://地址:端口&#10;https://地址:端口"></textarea>
-<p style="color:#fbbf24;font-size:12px;margin-top:8px;">只改节点名称会同步链接备注。链接和下方连接字段同时填写时必须一致，否则提示并保存失败。只改下方连接字段时，可先清空链接；批量链接导入时请清空下方字段。</p>
+<p style="color:#fbbf24;font-size:12px;margin-top:8px;">只改节点名称会同步链接备注。链接与下方字段同时填写时必须一致，修改任一侧后可点击中间上下箭头一键同步，再保存；批量导入多条链接时请清空下方字段。</p>
 <small>支持 HTTP、HTTPS、SOCKS5 链接，以及 地址:端口。</small></div>
+            <div class="proxy-convert-bar" role="group" aria-label="链接与表单双向转换">
+                <div class="proxy-convert-actions">
+                    <button type="button" class="btn btn-secondary proxy-convert-btn" id="btn-proxy-link-to-form" onclick="convertProxyLinkToForm()" title="解析上方节点链接并填入下方表单">↓ 链接转表单</button>
+                    <button type="button" class="btn btn-secondary proxy-convert-btn" id="btn-proxy-form-to-link" onclick="convertProxyFormToLink()" title="根据下方表单重新生成上方节点链接">↑ 表单转链接</button>
+                </div>
+                <span class="proxy-convert-hint" id="proxy-convert-hint">双向转换：↓ 解析上方链接填入表单，↑ 由下方表单生成链接</span>
+            </div>
             <div class="form-group">
                 <label>节点名称 (如: 台湾HiNet家宽1、日本跳板)</label>
                 <input class="form-control" id="proxy-in-name" placeholder="节点别名">

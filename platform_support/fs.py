@@ -179,25 +179,52 @@ def sqlite_ro_uri(path):
     return Path(path).resolve().as_uri() + '?mode=ro'
 
 
-def is_trusted_root_binary(path, managed_dir=None):
-    """When running as root on POSIX, ensure a discovered binary is not user-writable."""
+def _owner_label(uid):
+    try:
+        import pwd
+        return f'{pwd.getpwuid(uid).pw_name} (UID {uid})'
+    except (ImportError, KeyError):
+        return f'UID {uid}'
+
+
+def root_binary_trust_issue(path, managed_dir=None):
+    """When running as root on POSIX, return why a binary path is not root-trusted, or None if trusted."""
     if not hasattr(os, 'geteuid') or os.geteuid() != 0:
-        return True
+        return None
     try:
         resolved = Path(path).resolve()
         if not resolved.is_file():
-            return False
+            return '本体文件不存在或不是普通文件'
+        stop_at = None
         if managed_dir is not None:
             managed = Path(managed_dir).resolve()
             if resolved.is_relative_to(managed):
-                return True
-        for current in [resolved] + list(resolved.parents):
+                stop_at = managed
+        current = resolved
+        while True:
             info = current.stat()
             if info.st_uid != 0:
-                return False
+                return (
+                    f'路径 {current} 属主为 {_owner_label(info.st_uid)}，非 root，'
+                    f'已拒绝以特权身份验证（可执行 sudo chown root:root "{current}" 修复）'
+                )
             if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-                # Allow sticky system dirs like /tmp only if not the file itself? Reject writable dirs entirely for root binaries.
-                return False
-        return True
-    except OSError:
-        return False
+                mode = oct(stat.S_IMODE(info.st_mode))[2:]
+                return (
+                    f'路径 {current} 权限包含组或其他用户可写位（{mode}），'
+                    f'已拒绝以特权身份验证（可执行 sudo chmod go-w "{current}" 修复）'
+                )
+            if stop_at is not None and current == stop_at:
+                break
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+        return None
+    except OSError as error:
+        return f'无法读取本体路径权限信息：{error}'
+
+
+def is_trusted_root_binary(path, managed_dir=None):
+    """When running as root on POSIX, ensure a discovered binary is not user-writable."""
+    return root_binary_trust_issue(path, managed_dir=managed_dir) is None

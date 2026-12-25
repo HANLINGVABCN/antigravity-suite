@@ -182,6 +182,60 @@ process.stdout.write(JSON.stringify({prefix,renamed,
     assert values['noRemark']==values['prefix']+'#New' and values['cleared']==''
 
 
+@pytest.mark.skipif(shutil.which('node') is None,reason='Frontend helper test requires Node.js')
+def test_editor_bidirectional_link_and_form_conversion_matches_backend_validation(tmp_path):
+    import subprocess,json
+    from pathlib import Path
+    editor=Path(__file__).parents[1]/'static/proxy-editor.js'
+    script=r'''
+const {parseLink, buildLink} = require(process.argv[1]);
+const parsedFull = parseLink('socks5h://a%40b:p%3A%40%20%2F@[2001:db8::1]:1080#%E8%8A%82%E7%82%B9%20A%231');
+const parsedHttp80 = parseLink('http://proxy.example:80#Port80');
+const parsedNoPort = parseLink('http://proxy.example#Default8080');
+const parsedBare = parseLink('198.51.100.2:3128', '回退名');
+const parsedNoAuth = parseLink('socks5://198.51.100.9:1080#NoAuth');
+const builtFromSaved = buildLink(
+    {name:'改地址节点', protocol:'socks5', host:'2001:db8::2', port:'2080', username:'a@b', password:'', clear_password:false},
+    {savedPassword:'p:@ /'}
+);
+const builtCleared = buildLink(
+    {name:'清密码节点', protocol:'http', host:'proxy.example', port:'8080', username:'alice', password:'', clear_password:true},
+    {savedPassword:'old-secret'}
+);
+let multiLineError = '';
+try { parseLink('http://a:80\nhttp://b:80'); } catch (e) { multiLineError = e.message; }
+process.stdout.write(JSON.stringify({parsedFull, parsedHttp80, parsedNoPort, parsedBare, parsedNoAuth, builtFromSaved, builtCleared, multiLineError}));
+'''
+    result=subprocess.run(['node','-e',script,str(editor)],capture_output=True,encoding='utf-8',check=True)
+    values=json.loads(result.stdout)
+    assert values['parsedFull']==dict(name='节点 A#1',protocol='socks5',host='2001:db8::1',port=1080,username='a@b',password='p:@ /')
+    assert values['parsedHttp80']['port']==80 and values['parsedNoPort']['port']==8080
+    assert values['parsedBare']==dict(name='回退名',protocol='http',host='198.51.100.2',port=3128,username='',password='')
+    assert values['parsedNoAuth']['password']==''
+    assert '多条链接' in values['multiLineError']
+
+    # Verify both converted representations pass backend update_proxy consistency checks cleanly!
+    nodes=ProxyManager(tmp_path)
+    node=nodes.add_proxy('原节点','socks5','2001:db8::1',1080,'a@b','p:@ /')
+    # 1. Form -> Link (preserving hidden saved password)
+    nodes.update_proxy(node['id'],dict(
+        name='改地址节点',protocol='socks5',host='2001:db8::2',port='2080',username='a@b',password='',clear_password=False,
+        link=values['builtFromSaved'],
+    ))
+    assert node['host']=='2001:db8::2' and node['port']==2080 and node['password']=='p:@ /'
+    # 2. Link -> Form (new link without password -> clear_password=True)
+    nodes.update_proxy(node['id'],dict(
+        **values['parsedNoAuth'],clear_password=True,link='socks5://198.51.100.9:1080#NoAuth',
+    ))
+    assert node['host']=='198.51.100.9' and node['username']=='' and node['password']==''
+    # 3. Form -> Link (clear_password=True)
+    nodes.update_proxy(node['id'],dict(
+        name='清密码节点',protocol='http',host='proxy.example',port='8080',username='alice',password='',clear_password=True,
+        link=values['builtCleared'],
+    ))
+    assert node['protocol']=='http' and node['username']=='alice' and node['password']==''
+
+
 @pytest.mark.parametrize('protocol,host,password',[
     ('http','node.example','private-password '),
     ('socks5h','2001:db8::1','p:@ /'),

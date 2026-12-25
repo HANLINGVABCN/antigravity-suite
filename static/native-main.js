@@ -4,7 +4,8 @@ const {transform,blockedLogout}=require('./suite-client-transform.js');
 const bootstrap=__AGY_BOOTSTRAP__;
 const dock=__AGY_DOCK__;
 const warning='退出登录可能使已保存的登录凭据失效。请返回配置面板，使用“退出配置”。';
-const guarded=new Map(),roots=new Map(),allowedPorts=new Set(),installedSessions=new WeakSet();
+const guarded=new Map(),roots=new Map(),allowedPorts=new Set(),installedSessions=new WeakSet(),watchedContents=new Set();
+const LOCAL_SCHEMES=new Set(['http:','https:']);
 let registered=false;
 function local(url) {
     try { const u=new URL(url);return ['127.0.0.1','localhost','[::1]'].includes(u.hostname)?u:null; }
@@ -67,21 +68,23 @@ function installSession(s) {
     s.protocol.handle('agy-suite',async request=>{
         const u=new URL(request.url),match=/^\/(\d+)\/main\.js$/.exec(u.pathname),id=Number(u.searchParams.get('window'));
         const root=roots.get(id);
-        if (u.hostname!=='client' || !match || !allowedPorts.has(match[1]) || !root || new URL(root).port!==match[1]) return new Response('拒绝请求',{status:403});
+        let rootUrl=null;
+        try { if(root) rootUrl=new URL(root); } catch {}
+        if (u.hostname!=='client' || !match || !allowedPorts.has(match[1]) || !rootUrl || !LOCAL_SCHEMES.has(rootUrl.protocol) || rootUrl.port!==match[1]) return new Response('拒绝请求',{status:403});
         try {
-            const original=(await fetchBytes('https://127.0.0.1:'+match[1]+'/main.js')).toString();
+            const original=(await fetchBytes(rootUrl.protocol+'//127.0.0.1:'+match[1]+'/main.js')).toString();
             const result=transform(original,bootstrap,dock);
             if(!result.supported) return new Response(original,{headers:{'Content-Type':'application/javascript'}});
             guarded.set(id,root);
             return new Response(result.source,{headers:{'Content-Type':'application/javascript','Cache-Control':'no-store'}});
         } catch {return new Response('throw new Error("原生退出保护加载失败，请返回配置面板");',{headers:{'Content-Type':'application/javascript'}});}
     });
-    s.webRequest.onBeforeRequest({urls:['https://127.0.0.1:*/*','https://localhost:*/*']},(details,callback)=>{
+    s.webRequest.onBeforeRequest({urls:['http://127.0.0.1:*/*','http://localhost:*/*','https://127.0.0.1:*/*','https://localhost:*/*']},(details,callback)=>{
         const u=local(details.url);
         if (u && allowedPorts.has(u.port) && blockedLogout(u.href)) {
             callback({cancel:true});void warn(null,details.webContentsId).catch(()=>{});return;
         }
-        if (u && u.pathname==='/main.js' && u.protocol==='https:' && details.resourceType==='script') {
+        if (u && u.pathname==='/main.js' && LOCAL_SCHEMES.has(u.protocol) && details.resourceType==='script') {
             const root=roots.get(details.webContentsId);
             if (root && root===u.origin) {
                 allowedPorts.add(u.port);
@@ -93,15 +96,45 @@ function installSession(s) {
 }
 function registerWindow(win,url) {
     const origin=local(url);
-    if(!origin || origin.protocol!=='https:' || origin.pathname!=='/')return;
-    roots.set(win.webContents.id,origin.origin);allowedPorts.add(origin.port);
-    win.webContents.once('destroyed',()=>{roots.delete(win.webContents.id);guarded.delete(win.webContents.id);});
-    if(app.isReady())installSession(win.webContents.session);
-    else app.whenReady().then(()=>installSession(win.webContents.session));
+    if(!origin || !LOCAL_SCHEMES.has(origin.protocol) || origin.pathname!=='/')return;
+    const contents=win?.webContents;
+    if(!contents)return;
+    const id=contents.id;
+    roots.set(id,origin.origin);allowedPorts.add(origin.port);
+    if(!watchedContents.has(id)) {
+        watchedContents.add(id);
+        contents.once('destroyed',()=>{roots.delete(id);guarded.delete(id);watchedContents.delete(id);});
+    }
+    if(app.isReady())installSession(contents.session);
+    else app.whenReady().then(()=>installSession(contents.session));
+}
+const AGY_SUITE_SCHEME={scheme:'agy-suite',privileges:{standard:true,secure:true,bypassCSP:true,supportFetchAPI:true}};
+function registerSuiteScheme() {
+    const original=protocol.registerSchemesAsPrivileged.bind(protocol);
+    let called=false;
+    const wrapped=function(customSchemes) {
+        called=true;
+        const list=Array.isArray(customSchemes)?customSchemes.filter(item=>item?.scheme!=='agy-suite'):[];
+        return original([...list,AGY_SUITE_SCHEME]);
+    };
+    try {
+        protocol.registerSchemesAsPrivileged=wrapped;
+    } catch {}
+    if(protocol.registerSchemesAsPrivileged!==wrapped) {
+        original([AGY_SUITE_SCHEME]);
+        return;
+    }
+    const schedule=typeof process.nextTick==='function'?process.nextTick:(fn=>Promise.resolve().then(fn));
+    schedule(()=>{
+        if(!called && !app.isReady()) {
+            called=true;
+            original([AGY_SUITE_SCHEME]);
+        }
+    });
 }
 function install() {
     if(registered)return;registered=true;
-    protocol.registerSchemesAsPrivileged([{scheme:'agy-suite',privileges:{standard:true,secure:true,bypassCSP:true,supportFetchAPI:true}}]);
+    registerSuiteScheme();
     app.on('session-created',s=>{if(app.isReady())installSession(s);else app.whenReady().then(()=>installSession(s));});
     app.on('window-all-closed',()=>{
         // Closing the last visible desktop window is an explicit stop, even if

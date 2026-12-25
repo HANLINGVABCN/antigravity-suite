@@ -3,6 +3,8 @@ let currentStatus = null;
         let coreInstallPollTimer = null;
         let currentEditingProfileId = null;
         let currentEditingProxyId = null;
+        let currentEditingProxyHasPassword = false;
+        let currentEditingProxySavedPassword = "";
         let proxyReturnTargetSelectId = null;
         let originalProxyLink = "";
         let proxyNameBeforeEdit = "";
@@ -287,6 +289,13 @@ let currentStatus = null;
                 pill.innerHTML = `🟢 反重力本体: 已就绪 (${coreStatus.size_mb}MB)`;
                 pill.style.cursor = "pointer";
                 pill.onclick = () => openCoreInstallModal();
+            } else if (coreStatus.diagnostic) {
+                pill.className = "pill";
+                pill.style.borderColor = "#f59e0b";
+                pill.style.color = "#fbbf24";
+                pill.innerHTML = `🟡 反重力本体: 校验未通过 (点击查看)`;
+                pill.style.cursor = "pointer";
+                pill.onclick = () => openCoreInstallModal();
             } else {
                 pill.className = "pill";
                 pill.style.borderColor = "#f59e0b";
@@ -464,14 +473,31 @@ let currentStatus = null;
             }
         }
 
+        function resetProxyConvertHint() {
+            const hint = document.getElementById("proxy-convert-hint");
+            if (!hint) return;
+            hint.classList.remove("is-ok");
+            hint.textContent = "双向转换：↓ 解析上方链接填入表单，↑ 由下方表单生成链接";
+        }
+
+        function setProxyConvertHint(text) {
+            const hint = document.getElementById("proxy-convert-hint");
+            if (!hint) return;
+            hint.classList.add("is-ok");
+            hint.textContent = text;
+        }
+
         function resetProxyModalState() {
             currentEditingProxyId = null;
+            currentEditingProxyHasPassword = false;
+            currentEditingProxySavedPassword = "";
             originalProxyLink = "";
             proxyNameBeforeEdit = "";
             proxyReturnTargetSelectId = null;
             document.getElementById("proxy-links").value = "";
             document.getElementById("proxy-in-pass").value = "";
             document.getElementById("proxy-in-pass").type = "password";
+            resetProxyConvertHint();
         }
 
         function closeProxyModal() {
@@ -488,9 +514,12 @@ let currentStatus = null;
         // Modals
         function openAddProxyModal(options = {}) {
             currentEditingProxyId = null;
+            currentEditingProxyHasPassword = false;
+            currentEditingProxySavedPassword = "";
             originalProxyLink = "";
             proxyNameBeforeEdit = "";
             proxyReturnTargetSelectId = options.returnSelectId || null;
+            resetProxyConvertHint();
             document.getElementById("proxy-modal-title").textContent = "添加出站代理节点";
             document.getElementById("proxy-identity").style.display = "none";
             document.getElementById("proxy-password-actions").style.display = "none";
@@ -519,6 +548,12 @@ let currentStatus = null;
             document.getElementById("proxy-bound").textContent = data.bound_profiles.map(p => p.name + "（" + p.id + "）").join("、") || "未绑定";
             document.getElementById("proxy-links-label").textContent = "当前节点链接（可复制或替换，ID 保持不变）";
             originalProxyLink = proxy.link;
+            currentEditingProxyHasPassword = Boolean(proxy.has_password);
+            try {
+                currentEditingProxySavedPassword = ProxyEditor.parseLink(originalProxyLink, proxy.name, { allowLegacy: true }).password || "";
+            } catch {
+                currentEditingProxySavedPassword = "";
+            }
             document.getElementById("proxy-links").value = originalProxyLink;
             document.getElementById("proxy-in-name").value = proxy.name;
             proxyNameBeforeEdit = proxy.name;
@@ -546,6 +581,71 @@ let currentStatus = null;
             link.value = ProxyEditor.syncName(link.value, proxyNameBeforeEdit, event.target.value);
             proxyNameBeforeEdit = event.target.value.trim();
         });
+        function convertProxyLinkToForm() {
+            PortalUI.clearError("modal-proxy");
+            const protocolSelect = document.getElementById("proxy-in-proto");
+            const allowLegacy = Boolean(currentEditingProxyId && protocolSelect.dataset.savedProtocol);
+            const fallbackName = document.getElementById("proxy-in-name").value.trim() || proxyNameBeforeEdit || "导入节点";
+            try {
+                const parsed = ProxyEditor.parseLink(document.getElementById("proxy-links").value, fallbackName, { allowLegacy });
+                document.getElementById("proxy-in-name").value = parsed.name;
+                proxyNameBeforeEdit = parsed.name;
+                if ([...protocolSelect.options].some(option => option.value === parsed.protocol)) {
+                    protocolSelect.querySelector('[data-legacy]')?.remove();
+                    delete protocolSelect.dataset.savedProtocol;
+                    protocolSelect.value = parsed.protocol;
+                } else {
+                    let keep = protocolSelect.querySelector('[data-legacy]');
+                    if (!keep) {
+                        keep = new Option('保留原协议', '');
+                        keep.disabled = true;
+                        keep.dataset.legacy = '1';
+                        protocolSelect.appendChild(keep);
+                    }
+                    protocolSelect.value = '';
+                    protocolSelect.dataset.savedProtocol = parsed.protocol;
+                }
+                document.getElementById("proxy-in-host").value = parsed.host;
+                document.getElementById("proxy-in-port").value = String(parsed.port);
+                document.getElementById("proxy-in-user").value = parsed.username;
+                const clearCheckbox = document.getElementById("proxy-clear-password");
+                if (parsed.password !== "") {
+                    document.getElementById("proxy-in-pass").value = parsed.password;
+                    clearCheckbox.checked = false;
+                } else {
+                    document.getElementById("proxy-in-pass").value = "";
+                    clearCheckbox.checked = Boolean(currentEditingProxyId && currentEditingProxyHasPassword);
+                }
+                setProxyConvertHint("✅ 已将上方链接解析并填入下方表单，可直接保存");
+            } catch (error) {
+                resetProxyConvertHint();
+                PortalUI.showError("modal-proxy", error.message);
+            }
+        }
+        function convertProxyFormToLink() {
+            PortalUI.clearError("modal-proxy");
+            const protocolSelect = document.getElementById("proxy-in-proto");
+            const allowLegacy = Boolean(currentEditingProxyId && protocolSelect.dataset.savedProtocol);
+            const fields = {
+                name: document.getElementById("proxy-in-name").value,
+                protocol: protocolSelect.value || protocolSelect.dataset.savedProtocol || "socks5",
+                host: document.getElementById("proxy-in-host").value,
+                port: document.getElementById("proxy-in-port").value,
+                username: document.getElementById("proxy-in-user").value,
+                password: document.getElementById("proxy-in-pass").value,
+                clear_password: document.getElementById("proxy-clear-password").checked,
+            };
+            const savedPassword = (currentEditingProxyId && currentEditingProxyHasPassword) ? currentEditingProxySavedPassword : "";
+            try {
+                const generated = ProxyEditor.buildLink(fields, { allowLegacy, savedPassword });
+                document.getElementById("proxy-links").value = generated;
+                proxyNameBeforeEdit = fields.name.trim();
+                setProxyConvertHint("✅ 已根据下方表单生成上方链接，可直接保存");
+            } catch (error) {
+                resetProxyConvertHint();
+                PortalUI.showError("modal-proxy", error.message);
+            }
+        }
         async function showProxyPassword() {
             const input = document.getElementById("proxy-in-pass");
             const button = document.getElementById("proxy-password-reveal");
@@ -833,8 +933,12 @@ let currentStatus = null;
             document.getElementById("btn-do-core-install").style.display = coreStatus?.installed ? 'none' : 'inline-flex';
             document.getElementById("btn-do-core-install").textContent = "安装反重力";
             const box = document.getElementById("core-install-progress-box"); box.style.display = "block";
-            document.getElementById("core-install-status-text").textContent = coreStatus?.installed ?
-                "已发现可用反重力：" + coreStatus.binary_path + "。项目使用现有本体和配置；卸载会保留账号、配置及聊天记录。" : "未发现可用本体，请安装反重力。已有配置会保留。";
+            const diag = coreStatus?.diagnostic;
+            document.getElementById("core-install-status-text").textContent = coreStatus?.installed
+                ? "已发现可用反重力：" + coreStatus.binary_path + "。项目使用现有本体和配置；卸载会保留账号、配置及聊天记录。"
+                : diag
+                    ? "检测到反重力本体（" + diag.path + "），但未通过校验：" + diag.reason + "。修复后重新打开本窗口即可自动识别，或点击下方安装独立本体。"
+                    : "未发现可用本体，请安装反重力。已有配置会保留。";
             const task = coreStatus?.install_state?.status;
             if (['queued','downloading','installing','uninstalling'].includes(task)) pollCoreTask();
         }

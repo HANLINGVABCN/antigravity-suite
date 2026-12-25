@@ -3,12 +3,30 @@ import hashlib
 import base64
 import os
 import platform
+import stat
 import tempfile
 import shutil
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
-from platform_support.fs import ensure_private_dir
+from platform_support.fs import ensure_private_dir, safe_chown_nofollow
+
+
+def _harden_managed_core_tree(root):
+    """When installed by root on POSIX, ensure the managed core tree is root-owned and not group/world writable."""
+    if not hasattr(os, 'geteuid') or os.geteuid() != 0:
+        return
+    root = Path(root)
+    for item in [root] + list(root.rglob('*')):
+        if item.is_symlink():
+            continue
+        try:
+            safe_chown_nofollow(item, 0, 0)
+            info = item.lstat()
+            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                os.chmod(item, stat.S_IMODE(info.st_mode) & ~(stat.S_IWGRP | stat.S_IWOTH))
+        except FileNotFoundError:
+            continue
 
 
 class CoreInstaller:
@@ -41,7 +59,7 @@ class CoreInstaller:
             else:
                 # Only a validated standalone application directory may be moved.
                 from discovery import validate_binary
-                report=await asyncio.to_thread(validate_binary,binary)
+                report=await asyncio.to_thread(validate_binary,binary,managed_dir=root)
                 if not report['usable']:raise ValueError('没有已验证可接管的反重力本体')
                 directory=binary.parent
                 if directory.name.lower()!='antigravity' or len(directory.parts)<3:raise ValueError('此本体不是独立应用目录，不能自动卸载')
@@ -115,7 +133,9 @@ class CoreInstaller:
                 previous=root.with_name(root.name+'.previous')
                 if previous.exists(): await asyncio.to_thread(shutil.rmtree,previous)
                 if root.exists(): os.replace(root,previous)
-                try: await asyncio.to_thread(shutil.copytree,candidates[0].parent,root,symlinks=True)
+                try:
+                    await asyncio.to_thread(shutil.copytree,candidates[0].parent,root,symlinks=True)
+                    await asyncio.to_thread(_harden_managed_core_tree,root)
                 except Exception:
                     if root.exists(): await asyncio.to_thread(shutil.rmtree,root)
                     if previous.exists(): os.replace(previous,root)

@@ -199,6 +199,38 @@ def test_prefilled_node_rename_survives_polling_and_real_conflicts_stay_unsaved(
     page.locator('#proxy-save-button').click()
     pw.expect(page.locator('#modal-proxy .dialog-error')).to_contain_text('节点名称')
     assert node['name']=='新名称 #2'
+    page.locator('#modal-proxy .dialog-close').click()
+
+
+def test_proxy_bidirectional_link_and_form_convert_buttons(portal):
+    page=portal['page']
+    node=portal['node'];profile=portal['profile']
+    page.locator('#proxy-container button:has-text("详情与编辑")').click()
+    pw.expect(page.locator('#modal-proxy')).to_be_visible()
+    # 1. Paste a brand new link -> click ↓ 链接转表单 -> save cleanly without conflict
+    page.locator('#proxy-links').fill('http://newuser:newpass@198.51.100.77:8088#转换后节点')
+    page.locator('#btn-proxy-link-to-form').click()
+    pw.expect(page.locator('#proxy-in-name')).to_have_value('转换后节点')
+    pw.expect(page.locator('#proxy-in-proto')).to_have_value('http')
+    pw.expect(page.locator('#proxy-in-host')).to_have_value('198.51.100.77')
+    pw.expect(page.locator('#proxy-in-port')).to_have_value('8088')
+    pw.expect(page.locator('#proxy-in-user')).to_have_value('newuser')
+    pw.expect(page.locator('#proxy-in-pass')).to_have_value('newpass')
+    page.locator('#proxy-save-button').click()
+    pw.expect(page.locator('#modal-proxy')).to_be_hidden()
+    assert node['host']=='198.51.100.77' and node['port']==8088 and node['password']=='newpass'
+    assert profile['proxy_id']==node['id']
+    # 2. Edit form fields (keeping saved password blank) -> click ↑ 表单转链接 -> save cleanly
+    page.locator('#proxy-container button:has-text("详情与编辑")').click()
+    pw.expect(page.locator('#modal-proxy')).to_be_visible()
+    page.locator('#proxy-in-proto').select_option('socks5')
+    page.locator('#proxy-in-host').fill('198.51.100.88')
+    page.locator('#proxy-in-port').fill('1088')
+    page.locator('#btn-proxy-form-to-link').click()
+    pw.expect(page.locator('#proxy-links')).to_have_value('socks5://newuser:newpass@198.51.100.88:1088#%E8%BD%AC%E6%8D%A2%E5%90%8E%E8%8A%82%E7%82%B9')
+    page.locator('#proxy-save-button').click()
+    pw.expect(page.locator('#modal-proxy')).to_be_hidden()
+    assert node['protocol']=='socks5' and node['host']=='198.51.100.88' and node['port']==1088 and node['password']=='newpass'
 
 
 def test_nested_file_editor_returns_to_unsaved_profile_and_traps_focus(portal):

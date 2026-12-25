@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from platform_support.fs import is_trusted_root_binary
+from platform_support.fs import is_trusted_root_binary, root_binary_trust_issue
 from platform_support.win32 import (
     validate_pe_binary,
     win_config_dir_for,
@@ -74,33 +74,40 @@ def config_dir_for(item):
 
 def validate_binary(path,check_libraries=True,managed_dir=None):
     path=Path(path)
-    report=dict(path=str(path),usable=False,reason='没有可执行的反重力本体')
+    report=dict(path=str(path),usable=False,code='missing',reason='没有可执行的反重力本体')
     if not path.is_file():return report
     try:
         with path.open('rb') as probe:
             magic=probe.read(4)
     except OSError:
-        report['reason']='无法验证本体可用性';return report
+        report.update(code='unreadable',reason='无法验证本体可用性');return report
     if magic[:2]==b'MZ':
         return validate_pe_binary(path)
-    if not os.access(path,os.X_OK):return report
+    if not os.access(path,os.X_OK):
+        report.update(code='not_executable',reason='本体文件缺少可执行权限');return report
     resolved=path.resolve();report['path']=str(resolved)
     if not (resolved.parent/'resources/app.asar').is_file():
-        report['reason']='缺少本体资源文件';return report
+        report.update(code='missing_resources',reason='缺少本体资源文件');return report
     try:
         with resolved.open('rb') as file:header=file.read(20)
-        if len(header)<20 or header[:4]!=b'\x7fELF':report['reason']='本体不是可用的 Linux 可执行文件';return report
+        if len(header)<20 or header[:4]!=b'\x7fELF':
+            report.update(code='invalid_binary',reason='本体不是可用的 Linux 可执行文件');return report
         machine=struct.unpack('<H' if header[5]==1 else '>H',header[18:20])[0]
         expected={'x86_64':62,'amd64':62,'aarch64':183,'arm64':183}.get(platform.machine().lower())
-        if expected is not None and machine!=expected:report['reason']='本体架构与服务器不匹配';return report
-        if check_libraries and shutil.which('ldd'):
-            # Never invoke glibc ldd as root on a user-writable untrusted binary.
-            if not is_trusted_root_binary(resolved, managed_dir):
-                report['reason']='本体路径不属于受信任的系统或套件目录，已拒绝以特权身份验证';return report
-            result=subprocess.run(['ldd',str(resolved)],capture_output=True,text=True,timeout=8)
-            if 'not found' in result.stdout:report['reason']='本体运行库不完整';return report
-        report.update(usable=True,reason='发现可执行本体、资源和匹配的运行架构')
-    except (OSError,subprocess.TimeoutExpired):report['reason']='无法验证本体可用性'
+        if expected is not None and machine!=expected:
+            report.update(code='wrong_arch',reason='本体架构与服务器不匹配');return report
+        if check_libraries:
+            # Never trust or invoke glibc ldd as root on a user-writable untrusted binary.
+            trust_issue=root_binary_trust_issue(resolved, managed_dir)
+            if trust_issue:
+                report.update(code='untrusted_path',reason=trust_issue);return report
+            if shutil.which('ldd'):
+                result=subprocess.run(['ldd',str(resolved)],capture_output=True,text=True,timeout=8)
+                if 'not found' in result.stdout:
+                    report.update(code='missing_libraries',reason='本体运行库不完整');return report
+        report.update(usable=True,code='ok',reason='发现可执行本体、资源和匹配的运行架构')
+    except (OSError,subprocess.TimeoutExpired):
+        report.update(code='verify_error',reason='无法验证本体可用性')
     return report
 
 
@@ -110,16 +117,16 @@ def discover(cfg,proc_root=Path('/proc'),home_candidates=None,binary_candidates=
     engines=engine_processes(proc_root)
     data=Path(cfg.get('data_dir',Path(cfg['runtime_home']).parent)).resolve()
     managed=Path(cfg.get('core_directory',data/'core')).resolve()
-    candidates=[Path(p['executable']) for p in engines if is_trusted_root_binary(p['executable'], managed)]
+    candidates=[Path(p['executable']) for p in engines]
     candidates+=([Path(p) for p in binary_candidates] if binary_candidates is not None else
         [Path(cfg['antigravity_bin']),Path('/opt/Antigravity/antigravity'),Path('/opt/antigravity/antigravity'),Path('/usr/share/antigravity/antigravity')])
     command=shutil.which('antigravity')
-    if command and is_trusted_root_binary(command, managed):candidates.append(Path(command))
+    if command:candidates.append(Path(command))
     reports=[];seen=set()
     for path in candidates:
         key=str(path.resolve())
         if key in seen:continue
-        seen.add(key);reports.append(validate_binary(path))
+        seen.add(key);reports.append(validate_binary(path,managed_dir=managed))
     usable=[r for r in reports if r['usable']]
     usable.sort(key=lambda r:(Path(r['path']).is_relative_to(managed),r['path']!=str(Path(cfg['antigravity_bin']).resolve())))
     selected=usable[0]['path'] if usable else None

@@ -617,6 +617,44 @@ input[readonly],textarea[readonly] { color:#cbd5e1; background:#0b1324; }
 .proxy-select-row { display:flex; align-items:stretch; gap:8px; }
 .proxy-select-row select { flex:1 1 auto; min-width:0; }
 .proxy-inline-add { flex:0 0 auto; white-space:nowrap; }
+.proxy-convert-bar {
+    display:flex;
+    flex-wrap:wrap;
+    align-items:center;
+    gap:8px 12px;
+    padding:9px 12px;
+    margin:-4px 0 14px;
+    border-radius:10px;
+    background:rgba(15,23,42,.68);
+    border:1px dashed rgba(56,189,248,.35);
+}
+.proxy-convert-actions {
+    display:flex;
+    flex-wrap:wrap;
+    align-items:center;
+    gap:8px;
+}
+.proxy-convert-btn {
+    min-height:32px;
+    padding:5px 11px;
+    font-size:12.5px;
+    border-color:rgba(56,189,248,.35);
+    color:#bae6fd;
+}
+.proxy-convert-btn:hover {
+    border-color:rgba(125,211,252,.65);
+    background:rgba(14,165,233,.2);
+    color:#f0f9ff;
+}
+.proxy-convert-hint {
+    flex:1 1 200px;
+    font-size:12px;
+    line-height:1.45;
+    color:var(--text-sub);
+}
+.proxy-convert-hint.is-ok {
+    color:#6ee7b7;
+}
 .oauth-url-field { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; word-break:break-all; }
 .oauth-link-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 .oauth-link-actions .btn { flex:1 1 auto; }

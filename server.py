@@ -1139,8 +1139,13 @@ async def api(request):
         proc=s.supervisor.process
         file=Path(s.cfg['antigravity_bin'])
         installed=bool(s.discovered['binary']) if s.discovery_enabled else s.supervisor.installed()
+        installations=s.discovered['installations']
+        diagnostic=None if installed else next(
+            (item for item in installations if not item.get('usable') and item.get('code')!='missing' and item.get('reason')!='没有可执行的反重力本体'),
+            None,
+        )
         return ok(installed=installed,usable=installed,button_label='卸载反重力' if installed else '安装反重力',binary_path=s.discovered['binary'] if s.discovery_enabled else str(file),
-            installations=s.discovered['installations'],size_mb=round(file.stat().st_size/1024/1024,1) if file.exists() else 0,running=bool(proc and proc.poll() is None),active_port=s.supervisor.active_port,install_state=s.installer.state,managed=s.installer.managed_directory() in file.resolve().parents)
+            installations=installations,diagnostic=diagnostic,size_mb=round(file.stat().st_size/1024/1024,1) if file.exists() else 0,running=bool(proc and proc.poll() is None),active_port=s.supervisor.active_port,install_state=s.installer.state,managed=s.installer.managed_directory() in file.resolve().parents)
     if path=='system/discover' and method=='POST':
         if d.get('clear_ignore') or d.get('capture'):
             async with s.lock:
