@@ -94,7 +94,7 @@ function renderSuiteUpdate(data) {
     if (!suiteUpdateBusy && suiteUpdateTimer) { clearInterval(suiteUpdateTimer); suiteUpdateTimer = null; }
     if (isFinishedCurrentJob) {
         suiteUpdateRequestedJob = null;
-        setTimeout(() => window.location.reload(), 1000);
+        setTimeout(() => { if (window.isEmbeddedPortal?.()) window.suiteNavigateTop('/?portal=1'); else window.location.reload(); }, 1000);
     }
 }
 

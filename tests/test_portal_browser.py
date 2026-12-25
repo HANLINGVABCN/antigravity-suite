@@ -818,3 +818,119 @@ def test_edit_and_create_profile_modals_add_proxy_without_losing_edits(portal):
     second=next(p for p in state.proxies.list_proxies() if p['name']=='空配置节点')
     pw.expect(page.locator('#prof-in-proxy')).to_have_value(second['id'])
     pw.expect(page.locator('#prof-in-name')).to_have_value('空配置测试')
+
+
+def test_floating_portal_overlay_returns_without_reload_when_unchanged_and_reloads_when_changed(portal):
+    page=portal['page'];state=portal['state'];profile=portal['profile'];node=portal['node']
+    other=state.profiles.create_profile('备用切换账号','')
+    state.proxies.test_proxy=lambda _pid:dict(ok=True,ip='198.51.100.2',latency_ms=12)
+
+    # Standalone portal hides the embedded close button; launch profile cleanly through its proxy.
+    page.goto(portal['url']+'/?portal=1')
+    pw.expect(page.locator('#btn-portal-close')).to_be_hidden()
+    page.locator(f'#profile-container [data-card-id="{profile["id"]}"] button:has-text("切换并启动")').click()
+    pw.expect(page.locator(f'#profile-container [data-card-id="{profile["id"]}"] button.btn-enter')).to_be_visible()
+
+    # Load a mock IDE page containing runtime-watch.js + floating.js and mark its live DOM.
+    ide_loads=[]
+    def serve_ide(route):
+        if '?' in route.request.url and 'portal=' in route.request.url:
+            route.continue_();return
+        ide_loads.append(route.request.url)
+        route.fulfill(status=200,content_type='text/html',body='''<!doctype html>
+            <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+            <script src="/__suite/runtime-watch.js"></script></head>
+            <body style="margin:0"><textarea id="ide-draft"></textarea>
+            <script>window.__ide_alive_marker = Math.random();</script>
+            <script src="/__suite/floating.js"></script></body></html>''')
+    page.route(portal['url']+'/',serve_ide)
+    page.goto(portal['url']+'/')
+    page.locator('#ide-draft').fill('未发送的聊天草稿')
+    marker=page.evaluate('window.__ide_alive_marker')
+    assert len(ide_loads)==1
+
+    # Open embedded portal from floating dock.
+    page.locator('#ag-floating-btn').click()
+    page.locator('#ag-btn-portal').click()
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_visible()
+    pw.expect(page.locator('#ag-floating-btn')).to_be_hidden()
+    frame=page.frame_locator('#ag-portal-frame')
+    close_btn=frame.locator('#btn-portal-close')
+    pw.expect(close_btn).to_be_visible()
+    pw.expect(close_btn).to_be_enabled()
+    pw.expect(close_btn).to_have_attribute('data-return-mode','seamless')
+
+    # Renaming the active profile is harmless: close button stays in seamless mode.
+    frame.locator(f'#profile-container [data-card-id="{profile["id"]}"] button:has-text("详情与编辑")').click()
+    pw.expect(frame.locator('#modal-edit-profile')).to_be_visible()
+    frame.locator('#edit-prof-name').fill('改名后的主力账号')
+    page.once('dialog',lambda d:d.accept())
+    frame.locator('#modal-edit-profile button:has-text("保存档案修改")').click()
+    pw.expect(frame.locator('#modal-edit-profile')).to_be_hidden()
+    pw.expect(close_btn).to_have_attribute('data-return-mode','seamless')
+
+    # Renaming the active proxy node is also harmless: close button stays in seamless mode.
+    frame.locator(f'#proxy-container [data-card-id="{node["id"]}"] button:has-text("详情与编辑")').click()
+    pw.expect(frame.locator('#modal-proxy')).to_be_visible()
+    frame.locator('#proxy-in-name').fill('改名后的节点')
+    frame.locator('#proxy-save-button').click()
+    pw.expect(frame.locator('#modal-proxy')).to_be_hidden()
+    pw.expect(close_btn).to_have_attribute('data-return-mode','seamless')
+
+    # Clicking × closes the overlay without reloading the underlying IDE page.
+    close_btn.click()
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_hidden()
+    pw.expect(page.locator('#ag-floating-btn')).to_be_visible()
+    assert page.evaluate('window.__ide_alive_marker')==marker
+    pw.expect(page.locator('#ide-draft')).to_have_value('未发送的聊天草稿')
+    assert len(ide_loads)==1
+
+    # Re-open, open a sub-modal, press Escape: closes sub-modal first, second Escape closes overlay seamlessly.
+    page.locator('#ag-floating-btn').click()
+    page.locator('#ag-btn-portal').click()
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_visible()
+    frame=page.frame_locator('#ag-portal-frame')
+    frame.get_by_role('button',name='+ 空配置',exact=True).click()
+    pw.expect(frame.locator('#modal-create-profile')).to_be_visible()
+    page.keyboard.press('Escape')
+    pw.expect(frame.locator('#modal-create-profile')).to_be_hidden()
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_visible()
+    page.keyboard.press('Escape')
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_hidden()
+    assert page.evaluate('window.__ide_alive_marker')==marker
+    assert len(ide_loads)==1
+
+    # Re-open and click the green "进入" button when unchanged: also closes seamlessly without reload.
+    page.locator('#ag-floating-btn').click()
+    page.locator('#ag-btn-portal').click()
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_visible()
+    frame=page.frame_locator('#ag-portal-frame')
+    frame.locator(f'#profile-container [data-card-id="{profile["id"]}"] button.btn-enter').click()
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_hidden()
+    assert page.evaluate('window.__ide_alive_marker')==marker
+    assert len(ide_loads)==1
+
+    # Re-open, stop engine (runtime-watch must NOT redirect away while overlay is open),
+    # verify × is disabled, then switch profile and verify × reloads top window to enter new profile.
+    page.locator('#ag-floating-btn').click()
+    page.locator('#ag-btn-portal').click()
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_visible()
+    frame=page.frame_locator('#ag-portal-frame')
+    close_btn=frame.locator('#btn-portal-close')
+    page.once('dialog',lambda d:d.accept())
+    frame.locator('#btn-engine-toggle').click()
+    pw.expect(close_btn).to_be_disabled()
+    pw.expect(close_btn).to_have_attribute('data-return-mode','blocked')
+    pw.expect(page.locator('#ag-portal-overlay')).to_be_visible()
+
+    state.last_switch=0
+    frame.locator(f'#profile-container [data-card-id="{other["id"]}"] button:has-text("切换并启动")').click()
+    pw.expect(close_btn).to_be_enabled()
+    pw.expect(close_btn).to_have_attribute('data-return-mode','reload')
+    assert 'is-reload-return' in (close_btn.get_attribute('class') or '')
+
+    close_btn.click()
+    page.wait_for_function('m => window.__ide_alive_marker !== m',arg=marker)
+    assert len(ide_loads)==2
+    assert state.active==other['id']
+    page.unroute(portal['url']+'/',serve_ide)

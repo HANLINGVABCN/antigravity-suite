@@ -98,7 +98,7 @@ class SuiteState:
         self.exit_task=None;self.exit_state=dict(phase='idle',message='')
         self.opening_login=False
         self.login_environment_open=False
-        self._runtime_running=None;self._runtime_identity=None;self._runtime_exit_sequence=0
+        self._runtime_running=None;self._runtime_identity=None;self._runtime_exit_sequence=0;self._runtime_generation=0
         from native_control import NativeControl
         from session_operations import SessionOperations
         self.native_controls=NativeControl(self);self.session_ops=SessionOperations(self)
@@ -108,6 +108,9 @@ class SuiteState:
         self.service_restart=ServiceRestart(self)
     def is_local_mode(self):
         return is_local_mode(self.cfg)
+
+    def bump_runtime_generation(self):
+        self._runtime_generation += 1
 
     def revoke_session(self, token):
         if not isinstance(token, str) or not token:
@@ -163,6 +166,8 @@ class SuiteState:
             if self.cfg.get('engine_stopped'):
                 self.cfg['engine_stopped']=False;changed=True
             if identity!=self._runtime_identity:
+                if self._runtime_identity is not None:
+                    self.bump_runtime_generation()
                 self._auth_cache=None
                 profile=self.profiles.get_profile(self.active)
                 if hasattr(self.supervisor,'current_proxy_url'):
@@ -191,6 +196,7 @@ class SuiteState:
                     try:self.request_start(self.active,restart=True,bypass_cooldown=True)
                     except ValueError:pass
         elif self._runtime_running is True or exits>self._runtime_exit_sequence:
+            self.bump_runtime_generation()
             self.cfg['engine_stopped']=True;self.login_environment_open=False;self._auth_cache=None
             self.native_requires_restart=False;changed=True
         self._runtime_running=running;self._runtime_identity=identity;self._runtime_exit_sequence=exits
@@ -213,11 +219,13 @@ class SuiteState:
             try:
                 await asyncio.to_thread(self.profiles.cli_credentials.stop,spec)
                 await asyncio.to_thread(self.supervisor.stop_antigravity)
+                self.bump_runtime_generation()
                 await asyncio.to_thread(self.profiles.migrate_account_layout_once,spec)
                 if running and self.profiles.get_profile(self.active):
                     self.bind_engine_home(self.active)
                     await self.prepare_engine_proxy(self.profiles.get_profile(self.active))
                     await asyncio.to_thread(self.supervisor.start_antigravity,self.engine_proxy_url)
+                    self.bump_runtime_generation()
             finally:self.busy=False;self.supervisor.is_restarting=False
 
     async def import_account(self,path,include_proxy=False,include_history=False,history_mode='merge'):
@@ -234,7 +242,9 @@ class SuiteState:
         finally:
             if include_history:
                 try:
-                    if was_running:await asyncio.to_thread(self.supervisor.start_antigravity,self.engine_proxy_url)
+                    if was_running:
+                        await asyncio.to_thread(self.supervisor.start_antigravity,self.engine_proxy_url)
+                        self.bump_runtime_generation()
                 finally:self.busy=False;self.supervisor.is_restarting=False
 
     async def sync_native_login(self, force=False, allow_manual=False):
@@ -611,6 +621,7 @@ class SuiteState:
                 await self.session_ops.ensure_desktop_guard()
                 proxy_url=await self.prepare_engine_proxy(p)
                 await asyncio.to_thread(self.supervisor.start_antigravity,proxy_url)
+                self.bump_runtime_generation()
                 self.native_runtime_proxy_id=p.get('proxy_id') or None;self.native_requires_restart=False
                 self.cfg['native_logged_out']=False
                 self.cfg['login_environment']=False;self.login_environment_open=False
@@ -639,6 +650,7 @@ class SuiteState:
                         if old_running:
                             await self.prepare_engine_proxy(old_profile)
                             await asyncio.to_thread(self.supervisor.start_antigravity,self.engine_proxy_url)
+                            self.bump_runtime_generation()
                             self.native_runtime_proxy_id=old_profile.get('proxy_id') or None
                             self.native_requires_restart=False
                             token=self.profiles.installed_token_for_home(self.profiles.home)
@@ -653,6 +665,7 @@ class SuiteState:
         self.busy=True; self.supervisor.is_restarting=True
         try:
             await asyncio.to_thread(self.supervisor.stop_antigravity)
+            self.bump_runtime_generation()
             if self.loaded==self.active and self.profiles.get_profile(self.active) and not self.sessions.in_progress():
                 await asyncio.to_thread(self.profiles.save_active_to_profile,self.active)
         finally:
@@ -686,6 +699,39 @@ class SuiteState:
                 self.exit_state.update(phase='error',message='可能是登录缓存、运行环境或原生保护不兼容，退出未完成；存档保留。')
         self.exit_task=asyncio.create_task(run())
         return self.exit_state
+    def runtime_fingerprint(self):
+        proc=self.supervisor.process
+        running=bool(proc and proc.poll() is None)
+        port=None if self.busy or self.starting_profile_id or self.native_requires_restart else self.supervisor.active_port
+        if not running or not port:
+            return None
+        p=self.profiles.get_profile(self.active)
+        proxy_id=p.get('proxy_id') if p else (self.native_runtime_proxy_id if self.login_environment_open else None)
+        px=self.proxies.get_proxy(proxy_id) if proxy_id else None
+        proxy_sig=None
+        if px:
+            proxy_sig=(
+                px.get('id'),
+                self.proxies.normalize_protocol(px.get('protocol')),
+                px.get('host'),
+                px.get('port'),
+                px.get('username') or '',
+                hashlib.sha256(str(px.get('password') or '').encode('utf-8')).hexdigest(),
+            )
+        payload=json.dumps({
+            'generation':self._runtime_generation,
+            'profile_id':self.active or '',
+            'proxy':proxy_sig,
+            'engine_proxy_url':self.engine_proxy_url or '',
+            'port':int(port),
+            'pid':getattr(proc,'pid',None),
+            'proc_identity':repr(getattr(proc,'identity',None)),
+            'exit_seq':getattr(self.supervisor,'exit_sequence',0),
+            'logged_out':bool(self.cfg.get('native_logged_out')),
+            'login_env':bool(self.login_environment_open),
+        },sort_keys=True,separators=(',',':'))
+        return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:24]
+
     def status(self):
         p=self.profiles.get_profile(self.active)
         px=self.proxies.get_proxy(p.get('proxy_id')) if p and p.get('proxy_id') else None
@@ -696,7 +742,8 @@ class SuiteState:
         if not running:port=None
         return dict(active_profile=p,active_profile_id=self.active,active_proxy=px,engine_running=running,
                     antigravity_ready=bool(port),
-                    antigravity_port=port,active_port=port,busy=self.busy,last_error=self.last_error,
+                    antigravity_port=port,active_port=port,runtime_fingerprint=self.runtime_fingerprint(),
+                    busy=self.busy,last_error=self.last_error,
                     starting_profile_id=self.starting_profile_id,diagnostics=self.diagnostics,
                     quotas=self.quotas,
                     privacy=dict(enabled=True,browser_external_connections='blocked',client_ip_headers='removed',profile_homes='shared'),

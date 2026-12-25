@@ -33,7 +33,7 @@
                 xhr.upload.onload=()=>this.stage('上传完成，正在检查配置包');
                 xhr.onload=()=>{
                     let data;try{data=JSON.parse(xhr.responseText);}catch{reject(new Error('可能是反代返回异常或服务连接中断，请刷新配置列表确认后重试'));return;}
-                    if(xhr.status===401){window.location.href='/';reject(new Error('后台登录已失效，请重新登录'));return;}
+                    if(xhr.status===401){if(window.suiteNavigateTop)window.suiteNavigateTop('/');else window.location.href='/';reject(new Error('后台登录已失效，请重新登录'));return;}
                     if(xhr.status<200||xhr.status>=300||!data.ok){reject(new Error(data.error||'检查配置包失败（HTTP '+xhr.status+'）'));return;}
                     resolve(data);
                 };

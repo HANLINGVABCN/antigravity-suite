@@ -63,6 +63,24 @@
         #ag-floating-btn.is-docked .ag-edge-grip { display: block; color: #38bdf8; font: 22px system-ui; }
         #ag-floating-btn.is-dragging { cursor: grabbing; transition: none; }
         #ag-floating-btn[aria-expanded="true"] { visibility: hidden; }
+        #ag-floating-btn.is-portal-open { display: none; }
+        #ag-portal-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 999995;
+            background: #090e1a;
+            display: none;
+        }
+        #ag-portal-overlay.active {
+            display: block;
+        }
+        #ag-portal-overlay iframe {
+            width: 100%;
+            height: 100%;
+            border: 0;
+            display: block;
+            background: #090e1a;
+        }
         #ag-floating-btn:focus-visible { outline: 2px solid #38bdf8; }
         #ag-floating-btn:hover {
             background: #1e293b;
@@ -323,6 +341,13 @@
     authNotice.id = "ag-auth-notice";
     authNotice.style.cssText = "padding:10px 18px;font-size:12px;color:#fbbf24;line-height:1.5";
     drawer.insertBefore(authNotice, drawer.querySelector(".ag-footer"));
+    // Full-screen same-origin Portal Overlay (keeps Antigravity IDE alive underneath)
+    const portalOverlay = document.createElement("div");
+    portalOverlay.id = "ag-portal-overlay";
+    portalOverlay.setAttribute("role", "dialog");
+    portalOverlay.setAttribute("aria-modal", "true");
+    portalOverlay.setAttribute("aria-label", "Antigravity 控制管理大厅");
+    document.body.appendChild(portalOverlay);
     // Loading Mask for Restarts
     const mask = document.createElement("div");
     mask.id = "ag-loading-mask";
@@ -396,9 +421,89 @@
     overlay.addEventListener("click", closeDrawer);
     drawer.querySelector(".ag-close-btn").addEventListener("click", closeDrawer);
 
+    let portalFrame = null;
+    let portalOpening = false;
+    function closePortalOverlay(options = {}) {
+        const { reload = false, targetUrl = null } = options;
+        if (targetUrl) {
+            window.__ag_portal_overlay_open = false;
+            window.location.href = targetUrl;
+            return;
+        }
+        if (reload) {
+            window.__ag_portal_overlay_open = false;
+            if (window.location.pathname === "/" && !window.location.search && !window.location.hash) {
+                window.location.reload();
+            } else {
+                window.location.href = "/";
+            }
+            return;
+        }
+        portalOverlay.classList.remove("active");
+        if (portalFrame) {
+            portalFrame.remove();
+            portalFrame = null;
+        }
+        window.__ag_portal_overlay_open = false;
+        btn.classList.remove("is-portal-open");
+        placeDock();
+    }
+    async function openPortalOverlay() {
+        if (portalOpening || portalOverlay.classList.contains("active")) return;
+        portalOpening = true;
+        try {
+            const response = await fetch("/__suite/api/status", { cache: "no-store" });
+            if (response.status === 401) {
+                window.location.href = "/";
+                return;
+            }
+            if (!response.ok) {
+                window.location.href = "/?portal=1";
+                return;
+            }
+            const data = await response.json();
+            if (!data.antigravity_ready || data.engine_running === false || !data.runtime_fingerprint) {
+                window.location.href = "/?portal=1";
+                return;
+            }
+            closeDrawer();
+            btn.classList.add("is-portal-open");
+            window.__ag_portal_overlay_open = true;
+            const frame = document.createElement("iframe");
+            frame.id = "ag-portal-frame";
+            frame.title = "Antigravity 控制管理大厅";
+            frame.src = "/__suite/portal?embed=1&baseline=" + encodeURIComponent(String(data.runtime_fingerprint));
+            frame.addEventListener("load", () => {
+                try { frame.contentWindow?.focus(); } catch {}
+            });
+            portalFrame = frame;
+            portalOverlay.replaceChildren(frame);
+            portalOverlay.classList.add("active");
+        } catch {
+            window.__ag_portal_overlay_open = false;
+            btn.classList.remove("is-portal-open");
+            window.location.href = "/?portal=1";
+        } finally {
+            portalOpening = false;
+        }
+    }
+    window.addEventListener("message", event => {
+        if (event.origin !== window.location.origin) return;
+        if (!portalFrame || event.source !== portalFrame.contentWindow) return;
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "ag_suite_portal_close") {
+            closePortalOverlay({ reload: Boolean(msg.reload) });
+        } else if (msg.type === "ag_suite_portal_navigate" && typeof msg.url === "string") {
+            if (msg.url.startsWith("/") && !msg.url.startsWith("//")) {
+                closePortalOverlay({ targetUrl: msg.url });
+            }
+        }
+    });
+
     document.getElementById("ag-btn-portal").addEventListener("click", function() {
         if(window.antigravitySuiteNative)void window.antigravitySuiteNative.openPanel();
-        else window.location.href = "/?portal=1";
+        else void openPortalOverlay();
     });
 
     document.getElementById("ag-btn-restart").addEventListener("click", function() {

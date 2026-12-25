@@ -20,7 +20,7 @@ async function loadServiceRestartStatus(){
         if(busy||managementRestartJob||job.phase==='error')managementRestartMessage(status.textContent);
         if(managementRestartJob===job.job_id && ['success','error'].includes(job.phase)){
             clearInterval(managementRestartTimer);managementRestartTimer=null;managementRestartJob=null;
-            if(job.phase==='success')setTimeout(()=>location.reload(),1000);
+            if(job.phase==='success')setTimeout(()=>{if(window.isEmbeddedPortal?.())window.suiteNavigateTop('/?portal=1');else location.reload();},1000);
         }
     }catch {
         if(managementRestartJob)managementRestartMessage('后台正在重启，页面等待连接恢复…');
@@ -41,10 +41,10 @@ async function restartManagementService(fromSettings=true){
         managementRestartTimer=setInterval(loadServiceRestartStatus,1500);
         if(data.port_pending){
             const direct=location.port===String(data.running_port);
-            const target=new URL(location.href);
+            const target=new URL(window.isEmbeddedPortal?.()?'/?portal=1':location.href,location.origin);
             if(direct)target.port=String(data.saved_port);
             managementRestartMessage(direct?'后台重启后端口改为 '+data.saved_port+'，请用新地址重新打开。':'后台重启后请把反代或 SSH 转发目标改为 '+data.saved_port+'，然后刷新页面。');
-            if(direct)for(const id of ['service-restart-status','service-restart-header-status']){const link=document.createElement('a');link.href=target.href;link.textContent='打开新地址';document.getElementById(id).append(' ',link);}
+            if(direct)for(const id of ['service-restart-status','service-restart-header-status']){const link=document.createElement('a');link.href=target.href;if(window.isEmbeddedPortal?.())link.target='_top';link.textContent='打开新地址';document.getElementById(id).append(' ',link);}
             clearInterval(managementRestartTimer);managementRestartTimer=null;
         }
     }catch(error){if(fromSettings)PortalUI.showError('modal-service-settings',error.message);managementRestartMessage(error.message);managementRestartButtons(false,info.supported);}

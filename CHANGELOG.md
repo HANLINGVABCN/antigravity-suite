@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.8 — 2026-12-25
+
+- **从悬浮窗进入配置大厅支持全屏浮层模式，未变动配置/代理时点击 `×` 零重载瞬回反重力**：
+  - [server.py](server.py)、[session_operations.py](session_operations.py)：在 `/__suite/api/status` 中新增运行态指纹 `runtime_fingerprint`（综合当前活跃档案 ID、当前代理实际连接参数、引擎进程身份与端口、代际计数及登录态），档案改名、代理改名、查额度、预热、检测或增删改非当前配置均不改变指纹，切号、停启/重启引擎或更改当前代理连接信息则会刷新指纹。
+  - [privacy.py](privacy.py)：仅对已鉴权且返回 200 的嵌入态 `/__suite/portal?embed=1` 放行同源嵌套（`frame-ancestors 'self'` 与 `X-Frame-Options: SAMEORIGIN`），其余页面、API 与跨站嵌套继续严格禁止。
+  - [static/floating.js](static/floating.js)、[static/portal.html](static/portal.html)、[static/portal.css](static/portal.css)、[static/portal.js](static/portal.js)、[static/runtime-watch.js](static/runtime-watch.js)：Web 模式下从悬浮窗打开配置大厅改为全屏同源浮层，保持底层反重力与 WebSocket 存活；顶栏新增 `×` 返回按钮：未变更运行态时点击 `×`（或无二级弹窗时按 `Esc`、或点当前卡片「进入」）直接关闭浮层无感返回原页面；切号/重连代理并启动就绪后 `×` 切为琥珀提示态，点击自动顶层重载进入新环境；引擎停止或切换中时禁用 `×` 并暂停底层误跳页。
+  - [static/transfer-feedback.js](static/transfer-feedback.js)、[static/service-restart.js](static/service-restart.js)、[static/update.js](static/update.js)：嵌入模式下退出登录、401 失效、后台重启与自动更新统一跳转顶层窗口，避免 `iframe` 套娃。
+
 ## 0.13.7 — 2026-12-25
 
 - **移除「开机默认」配置功能，永远保持并自启当前所选账号**：

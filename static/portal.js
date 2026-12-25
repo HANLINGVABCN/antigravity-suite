@@ -14,6 +14,127 @@ let currentStatus = null;
         let selectedImportSource = 'suite';
         let importingProfile = false;
 
+        const EMBED_PARAMS = new URLSearchParams(window.location.search);
+        const IS_EMBEDDED_PORTAL = EMBED_PARAMS.get('embed') === '1' && window.parent !== window;
+        const EMBED_BASELINE_FINGERPRINT = EMBED_PARAMS.get('baseline') || '';
+        let closingEmbeddedPortal = false;
+
+        function suiteNavigateTop(path) {
+            const target = String(path || '/');
+            if (IS_EMBEDDED_PORTAL) {
+                try {
+                    window.parent.postMessage({ type: 'ag_suite_portal_navigate', url: target }, window.location.origin);
+                    return;
+                } catch {}
+                try {
+                    window.top.location.href = target;
+                    return;
+                } catch {}
+            }
+            window.location.href = target;
+        }
+        window.suiteNavigateTop = suiteNavigateTop;
+        window.isEmbeddedPortal = () => IS_EMBEDDED_PORTAL;
+
+        function embeddedReturnState(status = currentStatus) {
+            if (!IS_EMBEDDED_PORTAL) {
+                return { visible: false, mode: 'none', disabled: true, title: '', ariaLabel: '返回反重力' };
+            }
+            if (!status) {
+                return {
+                    visible: true,
+                    mode: 'seamless',
+                    disabled: false,
+                    title: '关闭并返回反重力（无需重新加载）',
+                    ariaLabel: '关闭并返回反重力',
+                };
+            }
+            const busy = Boolean(
+                localStartingId
+                || status.busy
+                || status.starting_profile_id
+                || status.opening_login
+                || ['queued', 'saving', 'opening'].includes(status.exit_state?.phase)
+            );
+            const ready = Boolean(status.antigravity_ready && status.engine_running !== false);
+            if (busy) {
+                return {
+                    visible: true,
+                    mode: 'blocked',
+                    disabled: true,
+                    title: '正在切换或操作反重力引擎，请等待完成后返回',
+                    ariaLabel: '正在操作反重力引擎，暂时无法返回',
+                };
+            }
+            if (!ready) {
+                return {
+                    visible: true,
+                    mode: 'blocked',
+                    disabled: true,
+                    title: '当前反重力未运行，请先启动后再返回',
+                    ariaLabel: '当前反重力未运行',
+                };
+            }
+            const currentFp = status.runtime_fingerprint || '';
+            const unchanged = Boolean(EMBED_BASELINE_FINGERPRINT && currentFp && currentFp === EMBED_BASELINE_FINGERPRINT);
+            if (unchanged) {
+                return {
+                    visible: true,
+                    mode: 'seamless',
+                    disabled: false,
+                    title: '关闭并返回反重力（无需重新加载）',
+                    ariaLabel: '关闭并返回反重力',
+                };
+            }
+            return {
+                visible: true,
+                mode: 'reload',
+                disabled: false,
+                title: '环境已变更，点击将重新加载进入反重力',
+                ariaLabel: '重新加载进入反重力',
+            };
+        }
+
+        function renderEmbeddedCloseButton() {
+            const btn = document.getElementById('btn-portal-close');
+            if (!btn) return;
+            const state = embeddedReturnState(currentStatus);
+            btn.hidden = !state.visible;
+            if (!state.visible) return;
+            btn.disabled = state.disabled || closingEmbeddedPortal;
+            btn.title = state.title;
+            btn.setAttribute('aria-label', state.ariaLabel);
+            btn.classList.toggle('is-reload-return', state.mode === 'reload');
+            btn.dataset.returnMode = state.mode;
+        }
+
+        async function closeEmbeddedPortal() {
+            if (!IS_EMBEDDED_PORTAL || closingEmbeddedPortal) return;
+            closingEmbeddedPortal = true;
+            renderEmbeddedCloseButton();
+            try {
+                let latest = currentStatus;
+                try {
+                    const res = await originalFetch('/__suite/api/status', { cache: 'no-store' });
+                    if (res.status === 401) {
+                        suiteNavigateTop('/');
+                        return;
+                    }
+                    if (res.ok) {
+                        latest = await res.json();
+                        currentStatus = latest;
+                    }
+                } catch {}
+                const state = embeddedReturnState(latest);
+                if (state.mode === 'blocked') return;
+                const reload = state.mode !== 'seamless';
+                window.parent.postMessage({ type: 'ag_suite_portal_close', reload }, window.location.origin);
+            } finally {
+                closingEmbeddedPortal = false;
+                renderEmbeddedCloseButton();
+            }
+        }
+
         let settingsOriginalUser = "";
         async function openServiceSettings() {
             await cancelAuthenticatorSetup();
@@ -38,7 +159,7 @@ let currentStatus = null;
                 code:document.getElementById("mfa-current-code").value.trim()})})).json();
             closeModals();
             if (result.restart_required) alert("设置已保存。重新打开“服务设置”并点击“重启后台服务”后，新端口才生效；请同步调整反代或 SSH 转发的目标端口。");
-            if (password || user !== settingsOriginalUser) window.location.href = "/";
+            if (password || user !== settingsOriginalUser) suiteNavigateTop("/");
         }
 
 
@@ -130,6 +251,7 @@ let currentStatus = null;
         }
         function showSummary() {
             SuiteCoreToggle.render(currentStatus,coreStatus);
+            renderEmbeddedCloseButton();
             const notice = document.getElementById("google-auth-notice");
             const message=document.getElementById('google-auth-text');
             const entry=document.getElementById('btn-open-login');
@@ -166,7 +288,7 @@ let currentStatus = null;
             try{
                 const status=await(await fetch('/__suite/api/status',{cache:'no-store'})).json();
                 if(status.native_session?.state!=='logged_out'){await fetchStatus();return;}
-                if(status.login_environment_ready&&!status.opening_login&&!status.busy){location.href='/';return;}
+                if(status.login_environment_ready&&!status.opening_login&&!status.busy){suiteNavigateTop('/');return;}
                 await fetch('/__suite/api/system/start',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
                 await fetchStatus();
             }catch(error){loginEntryError='登录界面暂未打开：'+error.message;}
@@ -219,7 +341,7 @@ let currentStatus = null;
             const response = await originalFetch(url, options);
             if (String(url).startsWith("/__suite/") && !response.ok) {
                 const data = await response.clone().json().catch(() => ({}));
-                if (response.status === 401) window.location.href = "/";
+                if (response.status === 401) suiteNavigateTop("/");
                 throw new Error(data.error || "请求失败 (" + response.status + ")");
             }
             return response;
@@ -308,6 +430,7 @@ let currentStatus = null;
 
         function renderUI() {
             if (!currentStatus) return;
+            renderEmbeddedCloseButton();
 
             // System pills
             const sysPill = document.getElementById("pill-system-status");
@@ -843,6 +966,10 @@ let currentStatus = null;
                     if (!data.running) await fetchStatus();
                     return;
                 }
+                if (IS_EMBEDDED_PORTAL) {
+                    await closeEmbeddedPortal();
+                    return;
+                }
                 window.location.href = "/";
                 return;
             }
@@ -1316,7 +1443,19 @@ let currentStatus = null;
 
         async function logout() {
             await fetch("/__suite/api/logout", {method:"POST"});
-            window.location.href = "/";
+            suiteNavigateTop("/");
+        }
+
+        if (IS_EMBEDDED_PORTAL) {
+            renderEmbeddedCloseButton();
+            document.addEventListener('keydown', event => {
+                if (event.key !== 'Escape' || event.defaultPrevented) return;
+                if (window.PortalUI?.hasOpenDialog?.()) return;
+                if (embeddedReturnState().mode === 'seamless') {
+                    event.preventDefault();
+                    void closeEmbeddedPortal();
+                }
+            });
         }
 
         fetchStatus();

@@ -88,6 +88,7 @@ class SessionOperations:
         s.native_runtime_proxy_id=proxy_id or None
         s.engine_proxy_url=await s.prepare_engine_proxy(dict(id=None,proxy_id=proxy_id))
         await asyncio.to_thread(s.supervisor.start_antigravity,s.engine_proxy_url)
+        s.bump_runtime_generation()
         s.login_environment_open=True;s.cfg['engine_stopped']=False;s.persist()
 
     async def exit(self,expected_profile_id=None):
@@ -114,6 +115,7 @@ class SessionOperations:
                 if spec and spec.get('runtime_kind')!='internal-login' and not getattr(s.supervisor,'native',False) and hasattr(s.supervisor,'configure_native'):
                     s.supervisor.configure_native(spec)
                 await asyncio.to_thread(s.supervisor.stop_antigravity)
+                s.bump_runtime_generation()
                 await s.sync_native_login(force=True)
                 old_id=s.active;old_loaded=s.loaded;old_profile=s.profiles.get_profile(old_id)
                 if old_profile and old_loaded==old_id:

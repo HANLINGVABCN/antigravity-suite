@@ -44,22 +44,33 @@ def normalize_upstream_headers(headers):
 _SAFE_HOST_RE = re.compile(r'^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$')
 
 
-def content_policy(request):
+def _allow_same_origin_embed(request, response=None):
+    if request is None or request.method not in ('GET', 'HEAD'):
+        return False
+    if request.path != '/__suite/portal' or request.query.get('embed') != '1':
+        return False
+    if response is not None and getattr(response, 'status', None) != 200:
+        return False
+    return True
+
+
+def content_policy(request, same_origin_frame=False):
     # Reject cross-origin browser traffic, including fetch, beacon, frames and fonts.
     # OAuth is a deliberate top-level navigation from the manager, not a subresource.
     host = request.host if _SAFE_HOST_RE.fullmatch(request.host or '') else ''
     ws_sources = (' ws://' + host + ' wss://' + host) if host else ''
+    frame_ancestors = "'self'" if same_origin_frame else "'none'"
     return ("default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; "
             "connect-src 'self'" + ws_sources + "; "
-            "frame-src 'self' blob:; frame-ancestors 'none'; worker-src 'self' blob:; media-src 'self' data: blob:; "
+            "frame-src 'self' blob:; frame-ancestors " + frame_ancestors + "; worker-src 'self' blob:; media-src 'self' data: blob:; "
             "object-src 'none'; base-uri 'self'; form-action 'self'")
 
 
-def privacy_headers(request):
-    return {'Content-Security-Policy': content_policy(request), 'Referrer-Policy': 'no-referrer',
+def privacy_headers(request, same_origin_frame=False):
+    return {'Content-Security-Policy': content_policy(request, same_origin_frame=same_origin_frame), 'Referrer-Policy': 'no-referrer',
             'X-DNS-Prefetch-Control': 'off', 'X-Content-Type-Options': 'nosniff',
-            'X-Frame-Options': 'DENY',
+            'X-Frame-Options': 'SAMEORIGIN' if same_origin_frame else 'DENY',
             'Permissions-Policy': 'camera=(), microphone=(self), geolocation=(), display-capture=()'}
 
 
@@ -78,6 +89,7 @@ def inject_privacy(html, profile_id):
 async def privacy_guard(request, handler):
     response = await handler(request)
     if not isinstance(response, web.WebSocketResponse) and not response.prepared:
-        for key, value in privacy_headers(request).items():
+        same_origin_frame = _allow_same_origin_embed(request, response)
+        for key, value in privacy_headers(request, same_origin_frame=same_origin_frame).items():
             response.headers[key] = value
     return response
