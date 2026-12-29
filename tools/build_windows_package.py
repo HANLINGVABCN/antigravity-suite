@@ -47,6 +47,7 @@ HIDDEN_IMPORTS = [
     'process_tracking',
     'profile_manager',
     'proxy_manager',
+    'proxy_protocols',
     'quota_service',
     'restart_worker',
     'security_api',
@@ -55,6 +56,7 @@ HIDDEN_IMPORTS = [
     'service_restart',
     'session_operations',
     'shared_history',
+    'singbox_runtime',
     'stream_transport',
     'suite_updater',
     'third_party_config',
@@ -275,10 +277,17 @@ def main(argv=None):
     parser.add_argument('--output', default='dist', help='Output directory for packaged artifacts.')
     parser.add_argument('--skip-installer', action='store_true', help='Build portable ZIP only without Inno Setup.')
     parser.add_argument('--smoke-test', action='store_true', help='Launch and verify the compiled executable.')
+    parser.add_argument('--sing-box-bin', default='', help='Optional path to sing-box.exe to bundle under bin/sing-box.exe.')
     args = parser.parse_args(argv)
 
     if sys.platform != 'win32':
         raise SystemExit('Windows 可执行文件打包需要在 Windows x64 环境（如 GitHub Actions windows-latest）执行。')
+
+    sing_box_src = None
+    if args.sing_box_bin:
+        sing_box_src = Path(args.sing_box_bin).expanduser().resolve()
+        if not sing_box_src.is_file():
+            raise SystemExit(f'指定的 sing-box 可执行文件不存在：{sing_box_src}')
 
     version = read_version(ROOT)
     output_dir = (ROOT / args.output).resolve()
@@ -296,6 +305,12 @@ def main(argv=None):
     exe_path = bundle_dir / 'AntigravitySuite.exe'
     if not exe_path.is_file():
         raise SystemExit(f'PyInstaller did not produce {exe_path}')
+
+    if sing_box_src is not None:
+        bundled_bin_dir = bundle_dir / 'bin'
+        bundled_bin_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sing_box_src, bundled_bin_dir / 'sing-box.exe')
+        print(f'Bundled sing-box binary: {bundled_bin_dir / "sing-box.exe"}')
 
     if args.smoke_test:
         smoke_test_executable(exe_path)

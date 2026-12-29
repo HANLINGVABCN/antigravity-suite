@@ -689,14 +689,14 @@ async def fetch_profile_quota(state, p_id):
     profile = state.profiles.get_profile(p_id)
     if not profile:
         raise ValueError('档案不存在')
-    proxy_url = state.proxy_url(profile)
-    if proxy_url:
+    proxy_target = state.proxy_target(profile) if hasattr(state, 'proxy_target') else state.proxy_url(profile)
+    if proxy_target:
         probe = await asyncio.to_thread(state.proxies.test_proxy, profile['proxy_id'])
         if not probe.get('ok'):
             raise ValueError('绑定的代理节点不可用，已阻止查额度请求避免改走直连')
 
     user_agent = await asyncio.to_thread(resolve_hub_user_agent, state.cfg)
-    async with OutboundProxy(proxy_url) as bridge, aiohttp.ClientSession(
+    async with OutboundProxy(proxy_target, data_dir=getattr(state, 'data', None), config=getattr(state, 'cfg', None)) as bridge, aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=20, sock_connect=10), trust_env=False
     ) as client:
         access_token, email, stored_project, _ = await _ensure_access_token(state, p_id, client, bridge.url)
@@ -892,8 +892,8 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
     profile = state.profiles.get_profile(p_id)
     if not profile:
         raise ValueError('档案不存在')
-    proxy_url = state.proxy_url(profile)
-    if proxy_url:
+    proxy_target = state.proxy_target(profile) if hasattr(state, 'proxy_target') else state.proxy_url(profile)
+    if proxy_target:
         probe = await asyncio.to_thread(state.proxies.test_proxy, profile['proxy_id'])
         if not probe.get('ok'):
             raise ValueError('绑定的代理节点不可用，已阻止预热请求避免改走直连')
@@ -958,7 +958,7 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
     results = []
     latest_quota = None
 
-    async with OutboundProxy(proxy_url) as bridge, aiohttp.ClientSession(
+    async with OutboundProxy(proxy_target, data_dir=getattr(state, 'data', None), config=getattr(state, 'cfg', None)) as bridge, aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=25, sock_connect=10), trust_env=False
     ) as client:
         access_token, email, stored_project, _ = await _ensure_access_token(state, p_id, client, bridge.url)

@@ -350,6 +350,27 @@ class ProfileManager:
                 raise ValueError('压缩包包含非法路径、链接或超过大小限制')
             yield member,parts
 
+    @staticmethod
+    def _validate_import_proxy(proxy):
+        from proxy_manager import MAX_CHAIN_DEPTH, ProxyManager
+        if not isinstance(proxy,dict):raise ValueError('代理文件格式无效')
+        ProxyManager.validate_fields(
+            proxy.get('name',''),proxy.get('protocol',''),proxy.get('host',''),
+            proxy.get('port',0),proxy.get('username',''),proxy.get('password',''),
+            config=proxy.get('config'),allow_legacy=True,
+        )
+        upstream_chain=proxy.get('upstream_chain')
+        if upstream_chain is not None:
+            if not isinstance(upstream_chain,list) or len(upstream_chain)>MAX_CHAIN_DEPTH-1:
+                raise ValueError('代理文件中的链式跳板格式或跳数无效')
+            for hop in upstream_chain:
+                if not isinstance(hop,dict):raise ValueError('代理文件中的链式跳板格式无效')
+                ProxyManager.validate_fields(
+                    hop.get('name',''),hop.get('protocol',''),hop.get('host',''),
+                    hop.get('port',0),hop.get('username',''),hop.get('password',''),
+                    config=hop.get('config'),allow_legacy=True,
+                )
+
     def _extract_import(self,tar_path,root):
         root=Path(root)
         with tarfile.open(tar_path,'r:gz') as tar:
@@ -374,9 +395,7 @@ class ProfileManager:
         if proxy_file.exists():
             if not proxy_file.is_file() or proxy_file.stat().st_size>65536:raise ValueError('代理文件格式无效或过大')
             proxy=json.loads(proxy_file.read_text(encoding='utf-8'))
-            from proxy_manager import ProxyManager
-            if not isinstance(proxy,dict):raise ValueError('代理文件格式无效')
-            ProxyManager.validate_fields(**{key:proxy.get(key,'') for key in ('name','protocol','host','port','username','password')},allow_legacy=True)
+            self._validate_import_proxy(proxy)
         return source,meta,proxy
 
     def inspect_import(self,tar_path):
@@ -402,12 +421,21 @@ class ProfileManager:
         if root not in store_roots:raise ValueError('档案包缺少 store 目录')
         if store_names.get(root,set())-{name for _,name in self.runtime_targets}:raise ValueError('未知运行目录')
         proxy=proxy_files.get(root)
+        preview_proxy=None
         if proxy is not None:
             from proxy_manager import ProxyManager
-            ProxyManager.validate_fields(**{key:proxy.get(key,'') for key in ('name','protocol','host','port','username','password')},allow_legacy=True)
+            self._validate_import_proxy(proxy)
+            pub=ProxyManager.public_proxy(proxy)
+            preview_proxy=dict(name=pub['name'],protocol=pub['protocol'],host=pub['host'],port=pub['port'])
+            if pub.get('summary_tags'):preview_proxy['summary_tags']=pub['summary_tags']
+            chain_hops=proxy.get('upstream_chain')
+            if isinstance(chain_hops,list) and chain_hops:
+                preview_proxy['chain_names']=[str(h.get('name','')) for h in chain_hops]+[pub['name']]
+        proxy_msg='无代理文件'
+        if preview_proxy is not None:
+            proxy_msg='包含链式代理（'+' → '.join(preview_proxy['chain_names'])+'）' if preview_proxy.get('chain_names') else '包含对应代理'
         return dict(name=str(meta.get('name','导入配置')),has_proxy=proxy is not None,has_history=bool(history_files),history_files=history_files,history_bytes=history_bytes,history_message='包含聊天文件' if history_files else '无聊天文件',
-                    proxy={key:ProxyManager.normalize_protocol(proxy.get(key)) if key=='protocol' else proxy.get(key) for key in ('name','protocol','host','port')} if proxy is not None else None,
-                    proxy_message='包含对应代理' if proxy is not None else '无代理文件')
+                    proxy=preview_proxy,proxy_message=proxy_msg)
 
     def import_profile(self,tar_path,proxy_manager=None,include_proxy=False,include_history=False,history_mode='merge'):
         from account_storage import TOKEN,read_bytes,write_bytes

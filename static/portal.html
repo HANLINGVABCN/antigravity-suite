@@ -69,6 +69,17 @@
                     <button class="btn btn-primary" onclick="openAddProxyModal()">+ 添加代理节点</button>
                 </div>
             </div>
+            <div class="singbox-bar" id="singbox-core-bar" hidden>
+                <div class="singbox-bar-info">
+                    <span id="singbox-core-status">sing-box 内核检测中…</span>
+                </div>
+                <div class="singbox-bar-actions">
+                    <select class="form-control singbox-proxy-select" id="singbox-install-proxy" title="可选：通过已有 HTTP/SOCKS5 节点下载 sing-box">
+                        <option value="">直连下载</option>
+                    </select>
+                    <button type="button" class="btn btn-secondary" id="btn-install-singbox" onclick="installSingBoxCore()">一键安装 sing-box</button>
+                </div>
+            </div>
             <div class="item-list" id="proxy-container">
                 <div style="color:var(--text-sub); font-size:13px; text-align:center; padding:30px;">正在加载代理列表...</div>
             </div>
@@ -85,9 +96,9 @@
                 <div class="form-group" style="font-size:12px;color:var(--text-sub);">创建时间：<span id="proxy-created">-</span><br>更新时间：<span id="proxy-updated">-</span><br>绑定配置：<span id="proxy-bound">-</span></div>
                 <p style="font-size:12px;color:var(--text-sub);margin-bottom:12px;">修改名称、地址或认证不会改变 ID，也不会解除配置绑定。当前 IDE 正在使用此节点时，修改连接信息前需先停止 IDE。</p>
             </div>
-<div class="form-group"><label id="proxy-links-label" for="proxy-links">节点链接（每行一个）</label><textarea class="form-control" id="proxy-links" rows="3" placeholder="http://账号:密码@地址:端口#备注&#10;socks5://地址:端口&#10;https://地址:端口"></textarea>
-<p style="color:#fbbf24;font-size:12px;margin-top:8px;">只改节点名称会同步链接备注。链接与下方字段同时填写时必须一致，修改任一侧后可点击中间上下箭头一键同步，再保存；批量导入多条链接时请清空下方字段。</p>
-<small>支持 HTTP、HTTPS、SOCKS5 链接，以及 地址:端口。</small></div>
+<div class="form-group"><label id="proxy-links-label" for="proxy-links">节点链接（每行一个，支持 Base64 订阅）</label><textarea class="form-control" id="proxy-links" rows="3" placeholder="vless://uuid@地址:443?security=reality&amp;pbk=...#备注&#10;hysteria2://密码@地址:443/?sni=...#备注&#10;socks5://账号:密码@地址:1080#备注"></textarea>
+<p style="color:#fbbf24;font-size:12px;margin-top:8px;">只改节点名称会同步链接备注。链接与下方字段同时填写时必须一致，修改任一侧后可点击中间上下箭头一键同步，再保存；批量导入多条链接或订阅时请清空下方字段。</p>
+<small>支持 HTTP / HTTPS / SOCKS5 / VLESS / Hysteria2 / TUIC / Trojan / VMess / AnyTLS / Shadowsocks 及 Base64 订阅。</small></div>
             <div class="proxy-convert-bar" role="group" aria-label="链接与表单双向转换">
                 <div class="proxy-convert-actions">
                     <button type="button" class="btn btn-secondary proxy-convert-btn" id="btn-proxy-link-to-form" onclick="convertProxyLinkToForm()" title="解析上方节点链接并填入下方表单">↓ 链接转表单</button>
@@ -101,11 +112,13 @@
             </div>
             <div class="form-group">
                 <label>协议类型</label>
-                <select class="form-control" id="proxy-in-proto">
-                    <option value="socks5">SOCKS5</option><option value="https">HTTPS</option>
-                    <option value="http">HTTP</option>
+                <select class="form-control" id="proxy-in-proto" onchange="updateProxyProtocolUI()">
+                    <option value="socks5">SOCKS5</option><option value="https">HTTPS</option><option value="http">HTTP</option>
+                    <option value="vless">VLESS</option><option value="hysteria2">Hysteria2</option><option value="tuic">TUIC v5</option>
+                    <option value="trojan">Trojan</option><option value="vmess">VMess</option><option value="anytls">AnyTLS</option>
+                    <option value="shadowsocks">Shadowsocks</option>
                 </select>
-                <small>SOCKS5 默认由代理服务器解析域名，无需另选“远程 DNS”。</small>
+                <small id="proxy-proto-hint">SOCKS5 默认由代理服务器解析域名，无需另选“远程 DNS”。</small>
             </div>
             <div style="display:grid; grid-template-columns: 2fr 1fr; gap:12px;" class="form-group">
                 <div>
@@ -117,13 +130,31 @@
                     <input class="form-control" id="proxy-in-port" type="number" placeholder="1080">
                 </div>
             </div>
-            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px;" class="form-group">
-                <div>
+            <div id="proxy-row-uuid" class="form-group" hidden>
+                <label for="proxy-cfg-uuid">UUID（密钥）</label>
+                <input class="form-control" id="proxy-cfg-uuid" type="password" placeholder="如 550e8400-e29b-41d4-a716-446655440000" autocomplete="off">
+                <small id="proxy-uuid-hint" style="color:var(--text-sub);"></small>
+            </div>
+            <div id="proxy-row-auth" style="display:grid; grid-template-columns: 1fr 1fr; gap:12px;" class="form-group">
+                <div id="proxy-col-user">
                     <label>用户名 (可选)</label>
                     <input class="form-control" id="proxy-in-user" placeholder="可留空">
                 </div>
-                <div>
-                    <label>密码 (可选)</label>
+                <div id="proxy-col-ss-method" hidden>
+                    <label for="proxy-cfg-ss-method">Shadowsocks 加密方式</label>
+                    <select class="form-control" id="proxy-cfg-ss-method">
+                        <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
+                        <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
+                        <option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305</option>
+                        <option value="aes-256-gcm">aes-256-gcm</option>
+                        <option value="aes-128-gcm">aes-128-gcm</option>
+                        <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
+                        <option value="xchacha20-ietf-poly1305">xchacha20-ietf-poly1305</option>
+                        <option value="none">none</option>
+                    </select>
+                </div>
+                <div id="proxy-col-pass">
+                    <label id="proxy-pass-label">密码 (可选)</label>
                     <input class="form-control" id="proxy-in-pass" type="password" placeholder="可留空" autocomplete="off">
                     <div id="proxy-password-actions" style="display:none;font-size:12px;line-height:1.8;margin-top:8px;">
                         <span id="proxy-password-status"></span><br>
@@ -131,6 +162,202 @@
                         <label style="margin-top:8px;"><input type="checkbox" id="proxy-clear-password"> 清除已保存密码</label>
                     </div>
                 </div>
+            </div>
+
+            <!-- 协议专属高级参数区（按协议动态显示） -->
+            <div id="proxy-advanced-fields" class="proxy-adv-box" hidden>
+                <div id="proxy-sec-vless" class="proxy-adv-grid" hidden>
+                    <div>
+                        <label for="proxy-cfg-flow">VLESS Flow</label>
+                        <input class="form-control" id="proxy-cfg-flow" list="vless-flow-list" placeholder="如 xtls-rprx-vision（可留空）">
+                        <datalist id="vless-flow-list"><option value="xtls-rprx-vision"></option></datalist>
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-pkt">Packet Encoding</label>
+                        <select class="form-control" id="proxy-cfg-pkt">
+                            <option value="">默认</option><option value="xudp">xudp</option><option value="packetaddr">packetaddr</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div id="proxy-sec-vmess" class="proxy-adv-grid" hidden>
+                    <div>
+                        <label for="proxy-cfg-vmess-cipher">加密方式 (scy)</label>
+                        <select class="form-control" id="proxy-cfg-vmess-cipher">
+                            <option value="auto">auto</option><option value="aes-128-gcm">aes-128-gcm</option>
+                            <option value="chacha20-poly1305">chacha20-poly1305</option><option value="none">none</option><option value="zero">zero</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-vmess-aid">AlterId (aid)</label>
+                        <input class="form-control" id="proxy-cfg-vmess-aid" type="number" min="0" max="65535" value="0">
+                    </div>
+                </div>
+
+                <div id="proxy-sec-tls" hidden>
+                    <div class="proxy-adv-grid">
+                        <div id="proxy-col-security">
+                            <label for="proxy-cfg-security">传输安全层</label>
+                            <select class="form-control" id="proxy-cfg-security" onchange="updateProxyProtocolUI()">
+                                <option value="none">无 (none)</option>
+                                <option value="tls">TLS</option>
+                                <option value="reality">Reality</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="proxy-cfg-sni">SNI (Server Name)</label>
+                            <input class="form-control" id="proxy-cfg-sni" placeholder="如 www.microsoft.com">
+                        </div>
+                        <div>
+                            <label for="proxy-cfg-alpn">ALPN (逗号分隔)</label>
+                            <input class="form-control" id="proxy-cfg-alpn" placeholder="如 h2,http/1.1 或 h3">
+                        </div>
+                        <div id="proxy-col-fp">
+                            <label for="proxy-cfg-fp">uTLS 指纹 (fp)</label>
+                            <select class="form-control" id="proxy-cfg-fp">
+                                <option value="">默认</option><option value="chrome">chrome</option><option value="firefox">firefox</option>
+                                <option value="safari">safari</option><option value="ios">ios</option><option value="android">android</option>
+                                <option value="edge">edge</option><option value="random">random</option><option value="randomized">randomized</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="proxy-check-row" id="proxy-col-insecure">
+                        <label><input type="checkbox" id="proxy-cfg-insecure"> 跳过 TLS 证书校验 (allowInsecure)</label>
+                    </div>
+                </div>
+
+                <div id="proxy-sec-reality" class="proxy-adv-grid" hidden>
+                    <div>
+                        <label for="proxy-cfg-pbk">Reality 公钥 (pbk · 必填)</label>
+                        <input class="form-control" id="proxy-cfg-pbk" placeholder="Public Key">
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-sid">ShortId (sid)</label>
+                        <input class="form-control" id="proxy-cfg-sid" placeholder="十六进制 ShortId">
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-spx">SpiderX (spx · 可选)</label>
+                        <input class="form-control" id="proxy-cfg-spx" placeholder="如 /">
+                    </div>
+                </div>
+
+                <div id="proxy-sec-transport" hidden>
+                    <div class="proxy-adv-grid">
+                        <div>
+                            <label for="proxy-cfg-transport">传输层 (type)</label>
+                            <select class="form-control" id="proxy-cfg-transport" onchange="updateProxyProtocolUI()">
+                                <option value="tcp">TCP</option><option value="ws">WebSocket (ws)</option>
+                                <option value="grpc">gRPC</option><option value="httpupgrade">HTTPUpgrade</option>
+                                <option value="http">HTTP / H2</option><option value="xhttp">XHTTP</option>
+                            </select>
+                        </div>
+                        <div id="proxy-col-tr-host" hidden>
+                            <label for="proxy-cfg-tr-host">伪装 Host</label>
+                            <input class="form-control" id="proxy-cfg-tr-host" placeholder="cdn.example.com">
+                        </div>
+                        <div id="proxy-col-tr-path" hidden>
+                            <label for="proxy-cfg-tr-path">路径 (path)</label>
+                            <input class="form-control" id="proxy-cfg-tr-path" placeholder="/">
+                        </div>
+                        <div id="proxy-col-tr-svc" hidden>
+                            <label for="proxy-cfg-tr-svc">gRPC ServiceName</label>
+                            <input class="form-control" id="proxy-cfg-tr-svc" placeholder="serviceName">
+                        </div>
+                        <div id="proxy-col-tr-mode" hidden>
+                            <label for="proxy-cfg-tr-mode">模式 (mode)</label>
+                            <input class="form-control" id="proxy-cfg-tr-mode" placeholder="如 gun / multi / auto">
+                        </div>
+                    </div>
+                </div>
+
+                <div id="proxy-sec-hy2" class="proxy-adv-grid" hidden>
+                    <div>
+                        <label for="proxy-cfg-obfs">混淆类型 (obfs)</label>
+                        <select class="form-control" id="proxy-cfg-obfs" onchange="updateProxyProtocolUI()">
+                            <option value="">无混淆</option><option value="salamander">salamander</option>
+                        </select>
+                    </div>
+                    <div id="proxy-col-obfs-pwd" hidden>
+                        <label for="proxy-cfg-obfs-pwd">混淆密码 (obfs-password)</label>
+                        <input class="form-control" id="proxy-cfg-obfs-pwd" type="password" placeholder="留空保持原值" autocomplete="off">
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-up">上行带宽 (Mbps · 可选)</label>
+                        <input class="form-control" id="proxy-cfg-up" type="number" min="0" placeholder="如 100">
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-down">下行带宽 (Mbps · 可选)</label>
+                        <input class="form-control" id="proxy-cfg-down" type="number" min="0" placeholder="如 500">
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-mport">端口跳跃 (mport · 可选)</label>
+                        <input class="form-control" id="proxy-cfg-mport" placeholder="如 20000-30000">
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-pin">证书指纹 (pinSHA256)</label>
+                        <input class="form-control" id="proxy-cfg-pin" placeholder="可选">
+                    </div>
+                </div>
+
+                <div id="proxy-sec-tuic" hidden>
+                    <div class="proxy-adv-grid">
+                        <div>
+                            <label for="proxy-cfg-tuic-cc">拥塞控制</label>
+                            <select class="form-control" id="proxy-cfg-tuic-cc">
+                                <option value="bbr">bbr</option><option value="cubic">cubic</option><option value="new_reno">new_reno</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="proxy-cfg-tuic-udp">UDP 中继模式</label>
+                            <select class="form-control" id="proxy-cfg-tuic-udp">
+                                <option value="native">native</option><option value="quic">quic</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="proxy-check-row">
+                        <label><input type="checkbox" id="proxy-cfg-tuic-disable-sni"> 禁用 SNI (disable_sni)</label>
+                        <label><input type="checkbox" id="proxy-cfg-tuic-0rtt"> 启用 0-RTT (zero_rtt_handshake)</label>
+                    </div>
+                </div>
+
+                <div id="proxy-sec-anytls" class="proxy-adv-grid" hidden>
+                    <div>
+                        <label for="proxy-cfg-anytls-check">空闲检测间隔</label>
+                        <input class="form-control" id="proxy-cfg-anytls-check" placeholder="如 30s">
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-anytls-timeout">空闲会话超时</label>
+                        <input class="form-control" id="proxy-cfg-anytls-timeout" placeholder="如 30s">
+                    </div>
+                    <div>
+                        <label for="proxy-cfg-anytls-min">最小空闲会话数</label>
+                        <input class="form-control" id="proxy-cfg-anytls-min" type="number" min="0" placeholder="如 0">
+                    </div>
+                </div>
+
+                <div id="proxy-sec-ss" hidden>
+                    <div class="proxy-adv-grid">
+                        <div>
+                            <label for="proxy-cfg-ss-plugin">插件 (plugin · 可选)</label>
+                            <input class="form-control" id="proxy-cfg-ss-plugin" placeholder="如 obfs-local / v2ray-plugin">
+                        </div>
+                        <div>
+                            <label for="proxy-cfg-ss-opts">插件参数 (plugin_opts)</label>
+                            <input class="form-control" id="proxy-cfg-ss-opts" placeholder="如 obfs=http;obfs-host=...">
+                        </div>
+                    </div>
+                    <div class="proxy-check-row">
+                        <label><input type="checkbox" id="proxy-cfg-ss-uot"> 启用 UDP over TCP (UoT)</label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="form-group proxy-chain-group">
+                <label for="proxy-in-upstream">前置跳板代理（可选 · 链式代理）</label>
+                <select class="form-control" id="proxy-in-upstream">
+                    <option value="">🌐 无前置跳板（直连此节点）</option>
+                </select>
+                <small>流量路径：本机 → 前置跳板 → 当前落地节点 → 目标站点（通过 sing-box detour 串联）。</small>
             </div>
             <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:20px;">
                 <button type="button" class="btn btn-secondary" onclick="closeProxyModal()">取消</button>

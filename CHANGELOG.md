@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.0 — 2026-12-29
+
+- **原生内置正式翻墙协议与链式代理支持（Linux 与 Windows 本地版通用，告别手动本地转发与 SS 被墙痛点）**：
+  - [proxy_protocols.py](proxy_protocols.py)、[singbox_runtime.py](singbox_runtime.py)、[outbound_proxy.py](outbound_proxy.py)：新增原生 `sing-box` 引擎托管与统一回环桥接，直连 HTTP/HTTPS/SOCKS5 保持纯 Python 零开销通道，遇到翻墙协议或链式代理自动按需拉起托管 `sing-box` 并监听 `127.0.0.1` 回环端口，统一覆盖 Antigravity 桌面端、`agy` CLI、OAuth 授权、后台额度探活、节点测速与更新器；前置探活失败绝不回退直连，配置文件以 `0600` 权限管理、不通过命令行暴露密钥，Windows 自动隐藏控制台窗口。
+  - **支持协议清单**：原生解析、生成与校验 `vless://`（Reality + XTLS-Vision / TLS / WS / gRPC / HTTPUpgrade / XHTTP）、`hysteria2://` / `hy2://`（含 Salamander 混淆）、`tuic://`（TUIC v5）、`trojan://`、`vmess://`（标准 V2RayN Base64 JSON 及 URI）、`anytls://`、`ss://`（SIP002 与 SS-2022），并支持批量导入混合链接与 Base64 订阅文本。
+  - **链式代理（前置跳板 → 落地节点）**：[proxy_manager.py](proxy_manager.py)、[server.py](server.py) 支持为任意节点指定前置抗封跳板（如 `VLESS-Reality` / `Hysteria2` → 家宽 `SOCKS5` 落地），自动防环路、拦截被依赖跳板误删，并对运行中账号上游跳板变更触发 `409` 防断联保护与全链路指纹刷新。
+  - **跨平台档案无痛迁移**：[profile_manager.py](profile_manager.py) 导出 `.tar.gz` 档案包时自动将绑定节点与完整 `upstream_chain` 打包进 `profile/proxy.json`，Linux VPS 与 Windows 本机之间一键导入即用，彻底摆脱本机 Clash/v2rayN 端口依赖。
+  - **大厅 UI 与 Windows 打包升级**：[static/proxy-editor.js](static/proxy-editor.js)、[static/portal.html](static/portal.html)、[static/portal.js](static/portal.js)、[static/portal.css](static/portal.css) 支持全协议双向转换、协议自适应字段、前置跳板选择器及 `sing-box` 内核状态/一键安装条；[tools/build_windows_package.py](tools/build_windows_package.py)、[.github/workflows/windows-build.yml](.github/workflows/windows-build.yml)、[.github/workflows/release.yml](.github/workflows/release.yml) 自动校验并内嵌官方 `sing-box.exe` 进 Windows 便携包与安装包。
+
 ## 0.13.8 — 2026-12-25
 
 - **从悬浮窗进入配置大厅支持全屏浮层模式，未变动配置/代理时点击 `×` 零重载瞬回反重力**：

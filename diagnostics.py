@@ -17,7 +17,7 @@ from process_supervisor import ProcessSupervisor
 IS_WINDOWS = sys.platform == 'win32'
 
 
-async def _probe_inactive_windows_oauth(state, p_id, proxy_url, progress):
+async def _probe_inactive_windows_oauth(state, p_id, proxy_target, progress):
     """Windowless OAuth refresh probe on Windows so inactive checks never flash an Electron window."""
     raw = archive_bytes(state.profiles, p_id)
     if not raw:
@@ -38,7 +38,7 @@ async def _probe_inactive_windows_oauth(state, p_id, proxy_url, progress):
     if client_secret:
         params['client_secret'] = client_secret
     from outbound_proxy import OutboundProxy
-    async with OutboundProxy(proxy_url) as bridge, aiohttp.ClientSession(
+    async with OutboundProxy(proxy_target, data_dir=getattr(state, 'data', None), config=getattr(state, 'cfg', None)) as bridge, aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=20), trust_env=False
     ) as client:
         async with client.post('https://oauth2.googleapis.com/token', data=params, proxy=bridge.url) as resp:
@@ -81,7 +81,7 @@ async def run_detection(state, p_id):
         profile = state.profiles.get_profile(p_id)
         if not profile:
             return
-        proxy = state.proxy_url(profile)
+        proxy = state.proxy_target(profile) if hasattr(state, 'proxy_target') else state.proxy_url(profile)
         proxy_result = None
         if proxy:
             progress(dict(stage='proxy', reason='正在检查代理节点；配置已经保存'))
@@ -132,7 +132,7 @@ async def run_detection(state, p_id):
             temporary = ProcessSupervisor(state.cfg['antigravity_bin'], state.cfg['display_num'], runtime_home=home)
             temporary.is_restarting = True
             from outbound_proxy import OutboundProxy
-            bridge = await OutboundProxy(proxy).__aenter__()
+            bridge = await OutboundProxy(proxy, data_dir=getattr(state, 'data', None), config=getattr(state, 'cfg', None)).__aenter__()
             await asyncio.to_thread(temporary.start_antigravity, bridge.url)
             context = SimpleNamespace(cfg=state.cfg, supervisor=temporary, http=state.http, active=p_id, busy=False)
             result = await auth_status(context, force=True, progress=progress)

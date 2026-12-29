@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -64,7 +65,8 @@ class SuiteState:
         self.cfg['data_dir']=str(self.data)
         self.cfg.setdefault('core_directory',str(self.data/'core'))
         self.profiles=profile_mgr or ProfileManager(self.data,cfg['profiles_dir'],cfg['runtime_home'])
-        self.proxies=ProxyManager(self.data)
+        self.proxies=ProxyManager(self.data,config=cfg)
+        self._singbox_lock=asyncio.Lock()
         self.supervisor=supervisor or ProcessSupervisor(
             cfg['antigravity_bin'], cfg['display_num'],
             runtime_home=cfg['runtime_home'], data_dir=self.data,
@@ -376,14 +378,26 @@ class SuiteState:
             if item['expires_at']<now:
                 Path(item['path']).unlink(missing_ok=True)
                 self.pending_imports.pop(token,None)
+    def singbox_manager(self):
+        from singbox_runtime import SingBoxManager
+        mgr=getattr(self,'_singbox_mgr',None)
+        if mgr is None:
+            data_dir=getattr(self,'data',None) or getattr(self.proxies,'data_dir',DATA_DIR)
+            mgr=SingBoxManager(data_dir,getattr(self,'cfg',None))
+            self._singbox_mgr=mgr
+        return mgr
+    def proxy_public(self, item, reveal_password=False):
+        return self.proxies.describe_proxy(item, reveal_password=reveal_password)
     async def prepare_engine_proxy(self, profile):
         from outbound_proxy import OutboundProxy
-        upstream=self.proxy_url(profile)
-        if self.outbound_bridge and getattr(self.outbound_bridge,'upstream',object())==upstream and (not upstream or getattr(self.outbound_bridge,'server',None)):
+        target=self.proxy_target(profile)
+        sig=target['signature'] if target else ''
+        if self.outbound_bridge and getattr(self.outbound_bridge,'signature',object())==sig and (not target or self.outbound_bridge.is_alive()):
             self.publish_cli_proxy(self.session_ops.runtime(),profile,self.engine_proxy_url)
             return self.engine_proxy_url
         if self.outbound_bridge: await self.outbound_bridge.close()
-        self.outbound_bridge=OutboundProxy(upstream)
+        data_dir=getattr(self,'data',None) or getattr(self.proxies,'data_dir',None)
+        self.outbound_bridge=OutboundProxy(target,data_dir=data_dir,config=getattr(self,'cfg',None))
         self.outbound_bridge.port=int(self.cfg.get('shared_proxy_port',0))
         await self.outbound_bridge.__aenter__()
         self.engine_proxy_url=self.outbound_bridge.url
@@ -415,6 +429,11 @@ class SuiteState:
         item=self.proxies.get_proxy(p['proxy_id'])
         if not item: raise ValueError('绑定的代理不存在，请重新选择')
         return self.proxies.get_proxy_url(item)
+    def proxy_target(self,p):
+        if not p or not p.get('proxy_id'): return None
+        item=self.proxies.get_proxy(p['proxy_id'])
+        if not item: raise ValueError('绑定的代理不存在，请重新选择')
+        return self.proxies.resolve_target(item,config=getattr(self,'cfg',None))
     def third_party_home(self, target=None):
         pid=target or self.active
         spec=None
@@ -569,7 +588,7 @@ class SuiteState:
                 native=self.session_ops.runtime()
                 if native:await asyncio.to_thread(self.profiles.cli_credentials.stop,native)
             old_running=bool(self.supervisor.process and self.supervisor.process.poll() is None)
-            proxy_url=self.proxy_url(p); self.busy=True; self.supervisor.is_restarting=True
+            self.proxy_target(p); self.busy=True; self.supervisor.is_restarting=True
             switched=False
             cleared_third_party=None
             cleared_home=None
@@ -710,14 +729,17 @@ class SuiteState:
         px=self.proxies.get_proxy(proxy_id) if proxy_id else None
         proxy_sig=None
         if px:
-            proxy_sig=(
-                px.get('id'),
-                self.proxies.normalize_protocol(px.get('protocol')),
-                px.get('host'),
-                px.get('port'),
-                px.get('username') or '',
-                hashlib.sha256(str(px.get('password') or '').encode('utf-8')).hexdigest(),
-            )
+            try:
+                proxy_sig=self.proxies.resolve_target(px,config=getattr(self,'cfg',None))['signature']
+            except ValueError:
+                proxy_sig=(
+                    px.get('id'),
+                    self.proxies.normalize_protocol(px.get('protocol')),
+                    px.get('host'),
+                    px.get('port'),
+                    px.get('username') or '',
+                    hashlib.sha256(str(px.get('password') or '').encode('utf-8')).hexdigest(),
+                )
         payload=json.dumps({
             'generation':self._runtime_generation,
             'profile_id':self.active or '',
@@ -736,7 +758,7 @@ class SuiteState:
         p=self.profiles.get_profile(self.active)
         px=self.proxies.get_proxy(p.get('proxy_id')) if p and p.get('proxy_id') else None
         if not p and self.login_environment_open and self.native_runtime_proxy_id:px=self.proxies.get_proxy(self.native_runtime_proxy_id)
-        if px: px={k:v for k,v in px.items() if k!='password'}
+        if px: px=self.proxy_public(px)
         port=None if self.busy or self.starting_profile_id or self.native_requires_restart else self.supervisor.active_port
         running=bool(self.supervisor.process and self.supervisor.process.poll() is None)
         if not running:port=None
@@ -760,7 +782,7 @@ class SuiteState:
                     overlay_enabled=bool(self.cfg.get('overlay_enabled', False)),
                     platform='windows' if IS_WINDOWS else 'linux',
                     tun_interfaces=detect_tun_interfaces() if IS_WINDOWS else [],
-                    profiles=self.profiles.list_profiles(),proxies=[self.proxies.public_proxy(p) for p in self.proxies.list_proxies()],system=system_memory())
+                    profiles=self.profiles.list_profiles(),proxies=[self.proxy_public(p) for p in self.proxies.list_proxies()],system=system_memory())
 
 def system_memory():
     if IS_WINDOWS:
@@ -1088,8 +1110,9 @@ async def api(request):
             if option not in ('0','1'):raise ValueError('是否导出聊天记录必须为 0 或 1')
             include_history=format=='suite' and option=='1'
             profile=s.profiles.get_profile(p_id)
-            node=s.proxies.get_proxy(profile.get('proxy_id')) if include_proxy and profile.get('proxy_id') else None
-            if include_proxy and not node:raise ValueError('此配置没有可导出的对应代理')
+            raw_node=s.proxies.get_proxy(profile.get('proxy_id')) if include_proxy and profile.get('proxy_id') else None
+            if include_proxy and not raw_node:raise ValueError('此配置没有可导出的对应代理')
+            node=s.proxies.export_node_payload(raw_node) if raw_node is not None else None
             if p_id==s.active and not s.sessions.in_progress():await asyncio.to_thread(s.profiles.save_active_to_profile,p_id)
             if format!='suite':
                 from external_import import export_external
@@ -1121,24 +1144,42 @@ async def api(request):
         finally:
             if export_tmp is not None:export_tmp.cleanup()
     if path=='proxies':
-        if method=='GET': return web.json_response([{k:v for k,v in p.items() if k!='password'} for p in s.proxies.list_proxies()])
+        if method=='GET': return web.json_response([s.proxy_public(p) for p in s.proxies.list_proxies()])
         if method=='POST':
             async with s.lock: p=await asyncio.to_thread(s.proxies.add_from_input,d)
-            return ok(proxy={k:v for k,v in p.items() if k!='password'})
+            return ok(proxy=s.proxy_public(p))
         if method=='DELETE':
             px=request.query.get('id')
             async with s.lock:
                 if any(p.get('proxy_id')==px for p in s.profiles.list_profiles()): raise ValueError('代理仍绑定在档案中，请先解除绑定')
+                dependents=s.proxies.dependent_proxies(px)
+                if dependents:
+                    names='、'.join(item['name'] for item in dependents[:5])
+                    raise ValueError(f'此代理正被其他节点作为前置跳板使用（{names}），请先解除链式引用')
                 s.proxies.delete_proxy(px)
             return ok()
+    if path=='proxies/core' and method=='GET':
+        return ok(**(await asyncio.to_thread(s.singbox_manager().status)))
+    if path=='proxies/core/install' and method=='POST':
+        install_lock=getattr(s,'_singbox_lock',None) or s.lock
+        async with install_lock:
+            proxy_id=str(d.get('proxy_id') or '').strip()
+            proxy_target=None
+            if proxy_id:
+                item=s.proxies.get_proxy(proxy_id)
+                if not item: raise ValueError('所选下载代理不存在')
+                proxy_target=s.proxies.resolve_target(item,config=s.cfg)
+            status=await s.singbox_manager().install_latest(proxy_target=proxy_target)
+        return ok(**status)
     if path=='proxies/detail' and method=='GET':
         async with s.lock:
             item=s.proxies.get_proxy(request.query.get('id'))
             if not item:raise ValueError('代理节点不存在')
-            proxy=s.proxies.public_proxy(item,reveal_password=request.query.get('reveal_password')=='1')
+            proxy=s.proxy_public(item,reveal_password=request.query.get('reveal_password')=='1')
             if request.query.get('include_link')=='1':proxy['link']=s.proxies.get_proxy_link(item)
             bound=[dict(id=p['id'],name=p['name']) for p in s.profiles.list_profiles() if p.get('proxy_id')==item['id']]
-        return ok(proxy=proxy,bound_profiles=bound)
+            dependents=[dict(id=dep['id'],name=dep['name']) for dep in s.proxies.dependent_proxies(item['id'])]
+        return ok(proxy=proxy,bound_profiles=bound,dependent_proxies=dependents)
     if path=='proxies/update' and method=='POST':
         proxy_id=d.get('id')
         fields={key:value for key,value in d.items() if key!='id'}
@@ -1146,15 +1187,24 @@ async def api(request):
             await s.ensure_switch_allowed()
             candidate=s.proxies.prepare_update(proxy_id,fields)
             item=s.proxies.get_proxy(proxy_id)
-            connection_changed=any((s.proxies.normalize_protocol(item.get(key))!=s.proxies.normalize_protocol(candidate.get(key)))
-                                   if key=='protocol' else item.get(key)!=candidate.get(key)
-                                   for key in ('protocol','host','port','username','password'))
+            connection_changed=any(
+                (s.proxies.normalize_protocol(item.get(key))!=s.proxies.normalize_protocol(candidate.get(key)))
+                if key=='protocol'
+                else ((item.get(key) or {})!=(candidate.get(key) or {}) if key=='config'
+                      else (str(item.get(key) or '')!=str(candidate.get(key) or '') if key=='upstream_proxy_id'
+                            else item.get(key)!=candidate.get(key)))
+                for key in ('protocol','host','port','username','password','config','upstream_proxy_id')
+            )
             active=s.profiles.get_profile(s.active)
             running=bool(s.supervisor.process and s.supervisor.process.poll() is None)
-            if connection_changed and running and active and active.get('proxy_id')==proxy_id:
-                return web.json_response(dict(ok=False,error='此节点正被当前 IDE 使用。请先停止 IDE，再修改连接信息；节点 ID 和绑定保持原值。',requires_stop=True),status=409)
-            affects_cli=bool(connection_changed and active and active.get('proxy_id')==proxy_id)
-            previous=dict(item)
+            active_proxy_id=active.get('proxy_id') if active else None
+            active_uses_node=bool(active_proxy_id and s.proxies.chain_contains(active_proxy_id,proxy_id))
+            if connection_changed and running and active_uses_node:
+                return web.json_response(dict(ok=False,error='此节点（或其下游链式代理）正被当前 IDE 使用。请先停止 IDE，再修改连接信息；节点 ID 和绑定保持原值。',requires_stop=True),status=409)
+            has_live_bridge=s.outbound_bridge is not None
+            has_cli_launcher=bool(s.profiles.cli_proxy and s.session_ops.runtime() and s.profiles.cli_proxy.records)
+            affects_cli=bool(connection_changed and active_uses_node and (has_live_bridge or has_cli_launcher))
+            previous=copy.deepcopy(item)
             if affects_cli:
                 native=s.session_ops.runtime()
                 if native:await asyncio.to_thread(s.profiles.cli_credentials.stop,native)
@@ -1168,13 +1218,14 @@ async def api(request):
                     raise ValueError('可能是共用代理桥重建失败，节点原配置已恢复，请检查后台运行状态')
             if connection_changed:
                 for p in s.profiles.list_profiles():
-                    if p.get('proxy_id')==proxy_id:s.diagnostics.pop(p['id'],None)
+                    if p.get('proxy_id') and s.proxies.chain_contains(p['proxy_id'],proxy_id):
+                        s.diagnostics.pop(p['id'],None)
                 s._auth_cache=None
-        return ok(proxy=s.proxies.public_proxy(updated),connection_changed=connection_changed)
+        return ok(proxy=s.proxy_public(updated),connection_changed=connection_changed)
     if path=='proxies/test' and method=='POST': return web.json_response(await asyncio.to_thread(s.proxies.test_proxy,d.get('proxy_id')))
     if path=='proxies/import-links' and method=='POST':
         async with s.lock: nodes=await asyncio.to_thread(s.proxies.import_links,d.get('links',''))
-        return ok(proxies=[{k:v for k,v in node.items() if k!='password'} for node in nodes])
+        return ok(proxies=[s.proxy_public(node) for node in nodes])
     if path=='system/core-status' and method=='GET':
         await s.refresh_runtime_status()
         proc=s.supervisor.process

@@ -112,8 +112,38 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
+      - name: Download and verify official sing-box (Windows amd64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ 'User-Agent' = 'antigravity-suite-ci'; 'Accept' = 'application/vnd.github+json' }
+          if ($env:GH_TOKEN) { $headers['Authorization'] = "Bearer $($env:GH_TOKEN)" }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/SagerNet/sing-box/releases/latest' -Headers $headers
+          $ver = $release.tag_name.TrimStart('v')
+          $assetName = "sing-box-$ver-windows-amd64.zip"
+          $asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+          if (-not $asset) { throw "Missing sing-box asset: $assetName" }
+          $work = Join-Path $env:RUNNER_TEMP 'sing-box'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $zipPath = Join-Path $work $assetName
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $headers
+          if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
+            $expected = $asset.digest.Substring(7).ToLowerInvariant()
+            $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "sing-box SHA256 mismatch: expected $expected, got $actual" }
+            Write-Host "Verified sing-box SHA256: $actual"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $work -Force
+          $bin = Get-ChildItem -Path $work -Recurse -Filter 'sing-box.exe' | Select-Object -First 1
+          if (-not $bin) { throw 'sing-box.exe not found in archive' }
+          & $bin.FullName version
+          echo "SING_BOX_BIN=$($bin.FullName)" >> $env:GITHUB_ENV
+
       - name: Build portable ZIP, setup EXE and run smoke test
-        run: python tools/build_windows_package.py --output dist --smoke-test
+        shell: pwsh
+        run: python tools/build_windows_package.py --output dist --smoke-test --sing-box-bin "$env:SING_BOX_BIN"
 
       - name: Upload Windows packages to GitHub Release
         env:

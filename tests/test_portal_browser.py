@@ -169,7 +169,7 @@ def test_prefilled_node_rename_survives_polling_and_real_conflicts_stay_unsaved(
     pw.expect(page.locator('#modal-proxy')).to_be_visible()
     pw.expect(page.locator('#proxy-id')).to_have_value(node['id'])
     pw.expect(page.locator('#proxy-in-proto')).to_have_value('socks5')
-    assert page.locator('#proxy-in-proto option').evaluate_all('options=>options.map(option=>option.textContent)')==['SOCKS5','HTTPS','HTTP']
+    assert page.locator('#proxy-in-proto option').evaluate_all('options=>options.map(option=>option.textContent)')==['SOCKS5','HTTPS','HTTP','VLESS','Hysteria2','TUIC v5','Trojan','VMess','AnyTLS','Shadowsocks']
     pw.expect(page.locator('#proxy-links')).not_to_have_value('')
     link=page.locator('#proxy-links').input_value()
     assert 'dummy-password' in link and '#%E8%8A%82' in link

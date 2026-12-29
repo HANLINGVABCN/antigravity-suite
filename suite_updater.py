@@ -283,11 +283,14 @@ class SuiteUpdater:
                 raise
         # On Windows local mode, fall back to the active profile's bound proxy if direct GitHub failed.
         active = self.state.profiles.get_profile(self.state.active) if getattr(self.state, 'active', None) else None
-        upstream = self.state.proxy_url(active) if active and active.get('proxy_id') else None
+        if active and active.get('proxy_id'):
+            upstream = self.state.proxy_target(active) if hasattr(self.state, 'proxy_target') else self.state.proxy_url(active)
+        else:
+            upstream = None
         if not upstream:
             raise ValueError('连接 GitHub 失败，请检查网络或代理设置后重试')
         from outbound_proxy import OutboundProxy
-        async with OutboundProxy(upstream) as bridge:
+        async with OutboundProxy(upstream, data_dir=getattr(self.state, 'data', None), config=getattr(self.state, 'cfg', None)) as bridge:
             await self._download_once(url,dest,limit,expected_size=expected_size,proxy_url=bridge.url,trust_env=False)
 
     async def check(self):

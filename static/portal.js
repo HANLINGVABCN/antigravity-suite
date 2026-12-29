@@ -1,10 +1,14 @@
 let currentStatus = null;
         let coreStatus = null;
+        let singboxStatus = null;
+        let installingSingbox = false;
         let coreInstallPollTimer = null;
         let currentEditingProfileId = null;
         let currentEditingProxyId = null;
         let currentEditingProxyHasPassword = false;
         let currentEditingProxySavedPassword = "";
+        let currentEditingProxySavedUuid = "";
+        let currentEditingProxySavedObfsPassword = "";
         let proxyReturnTargetSelectId = null;
         let originalProxyLink = "";
         let proxyNameBeforeEdit = "";
@@ -389,6 +393,72 @@ let currentStatus = null;
             return statusRequest;
         }
 
+        async function fetchSingBoxStatus() {
+            try {
+                const res = await fetch("/__suite/api/proxies/core");
+                singboxStatus = await res.json();
+                renderSingBoxBar();
+            } catch (e) {}
+        }
+
+        function renderSingBoxBar() {
+            const bar = document.getElementById("singbox-core-bar");
+            const statusEl = document.getElementById("singbox-core-status");
+            const btn = document.getElementById("btn-install-singbox");
+            const sel = document.getElementById("singbox-install-proxy");
+            if (!bar || !statusEl || !btn) return;
+            if (!singboxStatus) { bar.hidden = true; return; }
+            bar.hidden = false;
+            bar.classList.toggle("is-ready", Boolean(singboxStatus.available));
+            bar.classList.toggle("is-missing", !singboxStatus.available);
+            if (singboxStatus.available) {
+                const ver = singboxStatus.version ? `v${singboxStatus.version}` : "已安装";
+                const srcMap = { config: "自定义路径", bundled: "内置", managed: "托管目录", path: "系统 PATH" };
+                const srcLabel = srcMap[singboxStatus.source] || singboxStatus.source || "";
+                statusEl.textContent = `🟢 sing-box 内核已就绪（${ver}${srcLabel ? " · " + srcLabel : ""}）· 支持 VLESS/Hysteria2/TUIC/Trojan/VMess/AnyTLS/SS 及链式代理`;
+                btn.textContent = installingSingbox ? "更新中…" : "更新内核";
+                btn.className = "btn btn-secondary";
+            } else {
+                statusEl.textContent = `🟡 未检测到 sing-box 内核（使用高级协议或链式代理需先安装；普通 HTTP/SOCKS5 节点不受影响）`;
+                btn.textContent = installingSingbox ? "安装中…" : "一键安装 sing-box";
+                btn.className = "btn btn-primary";
+            }
+            btn.disabled = installingSingbox;
+            if (sel && !PortalUI.hasOpenDialog()) {
+                const prev = sel.value;
+                const basicProxies = (currentStatus?.proxies || []).filter(p => !p.requires_singbox);
+                sel.innerHTML = `<option value="">直连下载</option>` + basicProxies.map(
+                    p => `<option value="${p.id}">经 ${escapeHtml(p.name)} 下载</option>`
+                ).join("");
+                if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+                sel.hidden = basicProxies.length === 0;
+            }
+        }
+
+        async function installSingBoxCore() {
+            if (installingSingbox) return;
+            installingSingbox = true;
+            renderSingBoxBar();
+            const sel = document.getElementById("singbox-install-proxy");
+            const proxy_id = sel && !sel.hidden ? sel.value : "";
+            showTransferStatus("正在下载并校验官方 sing-box 内核，请稍候…", { phase: "waiting", persistent: true });
+            try {
+                const res = await fetch("/__suite/api/proxies/core/install", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(proxy_id ? { proxy_id } : {})
+                });
+                singboxStatus = await res.json();
+                showTransferStatus(`✅ sing-box 内核已安装就绪（v${singboxStatus.version || "最新"}）`);
+            } catch (error) {
+                showTransferStatus("sing-box 安装失败：" + error.message);
+                alert("sing-box 安装失败：" + error.message);
+            } finally {
+                installingSingbox = false;
+                renderSingBoxBar();
+            }
+        }
+
         async function fetchCoreStatus() {
             try {
                 const res = await fetch("/__suite/api/system/core-status");
@@ -440,7 +510,10 @@ let currentStatus = null;
             const tunList = Array.isArray(currentStatus.tun_interfaces) ? currentStatus.tun_interfaces : [];
             if (currentStatus.active_proxy) {
                 ipPill.className = "pill pill-active";
-                ipPill.textContent = `🛡️ 出口: ${currentStatus.active_proxy.name}`;
+                const apChain = Array.isArray(currentStatus.active_proxy.chain_names) && currentStatus.active_proxy.chain_names.length > 1
+                    ? currentStatus.active_proxy.chain_names.join(" → ")
+                    : currentStatus.active_proxy.name;
+                ipPill.textContent = `🛡️ 出口: ${apChain}`;
             } else if (tunList.length > 0) {
                 ipPill.className = "pill";
                 ipPill.textContent = `🌐 出口: 系统 TUN (${tunList[0]})`;
@@ -536,17 +609,33 @@ let currentStatus = null;
                 proxies.forEach(px => {
                     const div = document.createElement("div");
                     div.className = "card-item";
+                    const protoLabel = px.protocol === 'socks5h' ? 'socks5' : px.protocol;
+                    const summaryTags = Array.isArray(px.summary_tags)
+                        ? px.summary_tags.map(t => `<span class="pill pill-tag">${escapeHtml(t)}</span>`).join("")
+                        : "";
+                    const chainTitle = Array.isArray(px.chain_names) && px.chain_names.length > 1
+                        ? px.chain_names.join(" → ")
+                        : "";
+                    const chainPill = px.upstream_proxy_id
+                        ? `<span class="pill pill-chain" title="${escapeHtml(chainTitle)}">🔗 跳板: ${escapeHtml(px.upstream_proxy_name || px.upstream_proxy_id)}</span>`
+                        : "";
+                    const authLabel = px.has_secret
+                        ? (px.username ? '账号密码保护' : '密钥保护')
+                        : (px.username ? '账号鉴权' : '免密');
                     div.innerHTML = `
                         <div class="card-head">
                             <div class="card-title">
                                 🛡️ ${escapeHtml(px.name)}
-                                <span class="pill pill-proto">${escapeHtml(px.protocol==='socks5h'?'socks5':px.protocol)}</span>
+                                <span class="pill pill-proto">${escapeHtml(protoLabel)}</span>
+                                ${summaryTags}
+                                ${chainPill}
                             </div>
                             <button class="btn btn-danger" style="min-height:30px; padding:4px 10px; font-size:12px;" onclick="deleteProxy('${px.id}')">删除</button>
                         </div>
                         <div class="card-meta">
                             <span>地址: <b>${escapeHtml(px.host)}:${escapeHtml(px.port)}</b></span>
-                            <span>鉴权: ${px.username ? '账号密码保护' : '免密'}</span>
+                            <span>鉴权: ${authLabel}</span>
+                            ${chainTitle ? `<span>链路: <b>${escapeHtml(chainTitle)}</b></span>` : ''}
                             <span style="font-family:ui-monospace,monospace;">ID: ${escapeHtml(px.id)}</span>
                         </div>
                         <div class="card-actions">
@@ -559,10 +648,11 @@ let currentStatus = null;
                 });
             }
 
-            PortalUI.updateCards(pxCont, proxyCards, "代理池为空，可添加 HTTP / HTTPS / SOCKS5 节点。");
+            PortalUI.updateCards(pxCont, proxyCards, "代理池为空，支持 HTTP / HTTPS / SOCKS5 / VLESS / Hysteria2 / TUIC / Trojan / VMess / AnyTLS / Shadowsocks 及链式代理。");
 
-            // Update modal selects
+            // Update modal selects & sing-box download proxy list
             updateProxySelects(proxies);
+            renderSingBoxBar();
         }
 
         function updateProxySelects(proxies, options = {}) {
@@ -575,10 +665,338 @@ let currentStatus = null;
                 const selected = hasExplicit ? options.selectById[selId] : sel.value;
                 sel.innerHTML = `<option value="">🌐 直连（不使用代理）</option>`;
                 list.forEach(px => {
-                    sel.innerHTML += `<option value="${px.id}">🛡️ ${escapeHtml(px.name)} (${escapeHtml(px.host)}:${escapeHtml(px.port)})</option>`;
+                    const tag = px.upstream_proxy_id ? ` [链:${px.upstream_proxy_name || '跳板'}]` : '';
+                    sel.innerHTML += `<option value="${px.id}">🛡️ ${escapeHtml(px.name)} (${escapeHtml(px.protocol)} · ${escapeHtml(px.host)}:${escapeHtml(px.port)})${escapeHtml(tag)}</option>`;
                 });
                 if ([...sel.options].some(option => option.value === selected)) sel.value = selected;
             });
+        }
+
+        function proxyChainContains(proxies, leafId, targetId) {
+            if (!leafId || !targetId) return false;
+            const byId = new Map((proxies || []).map(p => [p.id, p]));
+            const seen = new Set();
+            let cur = leafId;
+            while (cur) {
+                if (cur === targetId) return true;
+                if (seen.has(cur)) return false;
+                seen.add(cur);
+                cur = byId.get(cur)?.upstream_proxy_id || "";
+            }
+            return false;
+        }
+
+        function populateUpstreamProxySelect(excludeProxyId, selectedId) {
+            const sel = document.getElementById("proxy-in-upstream");
+            if (!sel) return;
+            const proxies = currentStatus?.proxies || [];
+            sel.innerHTML = `<option value="">🌐 无前置跳板（直连此节点）</option>`;
+            proxies.forEach(px => {
+                if (excludeProxyId && (px.id === excludeProxyId || proxyChainContains(proxies, px.id, excludeProxyId))) {
+                    return;
+                }
+                const label = `${px.name} (${px.protocol} · ${px.host}:${px.port})`;
+                sel.innerHTML += `<option value="${px.id}">🔗 ${escapeHtml(label)}</option>`;
+            });
+            if (selectedId && [...sel.options].some(o => o.value === selectedId)) sel.value = selectedId;
+            else sel.value = "";
+        }
+
+        function isAdvancedProtocol(proto) {
+            return (ProxyEditor.ADVANCED_PROTOCOLS || []).includes(ProxyEditor.normalizeProtocol(proto));
+        }
+
+        function updateProxyProtocolUI() {
+            const protoSel = document.getElementById("proxy-in-proto");
+            const proto = ProxyEditor.normalizeProtocol(protoSel.value || protoSel.dataset.savedProtocol || "socks5");
+            const adv = isAdvancedProtocol(proto);
+
+            const hintMap = {
+                socks5: 'SOCKS5 默认由代理服务器解析域名，无需另选“远程 DNS”。',
+                https: 'HTTPS 代理通过 TLS 隧道连接上游代理服务器。',
+                http: '标准 HTTP CONNECT 代理。',
+                vless: 'VLESS 原生协议（由 sing-box 驱动），支持 Reality / TLS / Vision / WS / gRPC / HTTPUpgrade。',
+                hysteria2: 'Hysteria2 基于 QUIC 的高性能协议（由 sing-box 驱动），支持 salamander 混淆与端口跳跃。',
+                tuic: 'TUIC v5 基于 QUIC 协议（由 sing-box 驱动），支持 BBR / 0-RTT / native UDP。',
+                trojan: 'Trojan TLS 伪装协议（由 sing-box 驱动），支持 TCP / WS / gRPC / HTTPUpgrade。',
+                vmess: 'VMess 协议（由 sing-box 驱动），兼容 V2RayN Base64 链接与 URI 链接。',
+                anytls: 'AnyTLS 协议（需 sing-box 1.12+），支持 TLS + uTLS 指纹与空闲会话池管理。',
+                shadowsocks: 'Shadowsocks / SS-2022（由 sing-box 驱动），支持 SIP002 链接、插件与 UoT。',
+            };
+            const hintEl = document.getElementById("proxy-proto-hint");
+            if (hintEl) hintEl.textContent = hintMap[proto] || '使用保存的兼容协议。';
+
+            // UUID / User / SS-method / Password rows
+            const needsUuid = ['vless', 'vmess', 'tuic'].includes(proto);
+            const needsPass = !['vless', 'vmess'].includes(proto);
+            const showUser = !adv;
+            const showSsMethod = proto === 'shadowsocks';
+
+            document.getElementById("proxy-row-uuid").hidden = !needsUuid;
+            document.getElementById("proxy-row-auth").style.display = (!showUser && !showSsMethod && !needsPass) ? "none" : "grid";
+            document.getElementById("proxy-col-user").hidden = !showUser;
+            document.getElementById("proxy-col-ss-method").hidden = !showSsMethod;
+            document.getElementById("proxy-col-pass").hidden = !needsPass;
+
+            const passLabel = document.getElementById("proxy-pass-label");
+            if (passLabel) {
+                passLabel.textContent = !adv
+                    ? "密码 (可选)"
+                    : proto === 'tuic'
+                        ? "密码 (可选 · 密钥)"
+                        : proto === 'hysteria2'
+                            ? "认证密码 (auth · 必填)"
+                            : "密码 (必填 · 密钥)";
+            }
+
+            // Advanced box visibility
+            const advBox = document.getElementById("proxy-advanced-fields");
+            advBox.hidden = !adv;
+            document.getElementById("proxy-sec-vless").hidden = proto !== 'vless';
+            document.getElementById("proxy-sec-vmess").hidden = proto !== 'vmess';
+            document.getElementById("proxy-sec-hy2").hidden = proto !== 'hysteria2';
+            document.getElementById("proxy-sec-tuic").hidden = proto !== 'tuic';
+            document.getElementById("proxy-sec-anytls").hidden = proto !== 'anytls';
+            document.getElementById("proxy-sec-ss").hidden = proto !== 'shadowsocks';
+
+            // TLS / Security section
+            const hasTlsSec = ['vless', 'hysteria2', 'tuic', 'trojan', 'vmess', 'anytls'].includes(proto);
+            document.getElementById("proxy-sec-tls").hidden = !hasTlsSec;
+            const secSelect = document.getElementById("proxy-cfg-security");
+            const showSecSelect = proto === 'vless' || proto === 'vmess';
+            document.getElementById("proxy-col-security").hidden = !showSecSelect;
+            const realityOpt = secSelect.querySelector('option[value="reality"]');
+            if (realityOpt) realityOpt.hidden = proto !== 'vless';
+            if (proto === 'vmess' && secSelect.value === 'reality') secSelect.value = 'tls';
+
+            const secVal = showSecSelect ? secSelect.value : 'tls';
+            document.getElementById("proxy-col-fp").hidden = ['hysteria2', 'tuic'].includes(proto);
+            document.getElementById("proxy-col-insecure").hidden = proto === 'vless' && secVal === 'reality';
+            document.getElementById("proxy-sec-reality").hidden = !(proto === 'vless' && secVal === 'reality');
+
+            // Transport section
+            const hasTransport = ['vless', 'trojan', 'vmess'].includes(proto);
+            document.getElementById("proxy-sec-transport").hidden = !hasTransport;
+            if (hasTransport) {
+                const trSel = document.getElementById("proxy-cfg-transport");
+                const xhttpOpt = trSel.querySelector('option[value="xhttp"]');
+                if (xhttpOpt) xhttpOpt.hidden = proto !== 'vless';
+                if (proto !== 'vless' && trSel.value === 'xhttp') trSel.value = 'tcp';
+                const tr = trSel.value || 'tcp';
+                document.getElementById("proxy-col-tr-host").hidden = !['ws', 'httpupgrade', 'http', 'xhttp'].includes(tr);
+                document.getElementById("proxy-col-tr-path").hidden = !['ws', 'httpupgrade', 'http', 'xhttp'].includes(tr);
+                document.getElementById("proxy-col-tr-svc").hidden = tr !== 'grpc';
+                document.getElementById("proxy-col-tr-mode").hidden = !['grpc', 'xhttp'].includes(tr);
+            }
+
+            // Hysteria2 obfs password
+            if (proto === 'hysteria2') {
+                document.getElementById("proxy-col-obfs-pwd").hidden = !document.getElementById("proxy-cfg-obfs").value;
+            }
+        }
+
+        function resetAdvancedFormFields() {
+            const defaults = {
+                "proxy-cfg-uuid": "",
+                "proxy-cfg-ss-method": "2022-blake3-aes-128-gcm",
+                "proxy-cfg-flow": "",
+                "proxy-cfg-pkt": "",
+                "proxy-cfg-vmess-cipher": "auto",
+                "proxy-cfg-vmess-aid": "0",
+                "proxy-cfg-security": "none",
+                "proxy-cfg-sni": "",
+                "proxy-cfg-alpn": "",
+                "proxy-cfg-fp": "",
+                "proxy-cfg-pbk": "",
+                "proxy-cfg-sid": "",
+                "proxy-cfg-spx": "",
+                "proxy-cfg-transport": "tcp",
+                "proxy-cfg-tr-host": "",
+                "proxy-cfg-tr-path": "",
+                "proxy-cfg-tr-svc": "",
+                "proxy-cfg-tr-mode": "",
+                "proxy-cfg-obfs": "",
+                "proxy-cfg-obfs-pwd": "",
+                "proxy-cfg-up": "",
+                "proxy-cfg-down": "",
+                "proxy-cfg-mport": "",
+                "proxy-cfg-pin": "",
+                "proxy-cfg-tuic-cc": "bbr",
+                "proxy-cfg-tuic-udp": "native",
+                "proxy-cfg-anytls-check": "",
+                "proxy-cfg-anytls-timeout": "",
+                "proxy-cfg-anytls-min": "",
+                "proxy-cfg-ss-plugin": "",
+                "proxy-cfg-ss-opts": "",
+            };
+            for (const [id, val] of Object.entries(defaults)) {
+                const el = document.getElementById(id);
+                if (el) el.value = val;
+            }
+            for (const id of ["proxy-cfg-insecure", "proxy-cfg-tuic-disable-sni", "proxy-cfg-tuic-0rtt", "proxy-cfg-ss-uot"]) {
+                const el = document.getElementById(id);
+                if (el) el.checked = false;
+            }
+            const uuidHint = document.getElementById("proxy-uuid-hint");
+            if (uuidHint) uuidHint.textContent = "";
+        }
+
+        function fillProxyFormConfig(proto, cfg) {
+            resetAdvancedFormFields();
+            const c = cfg && typeof cfg === 'object' ? cfg : {};
+            const p = ProxyEditor.normalizeProtocol(proto);
+            if (!isAdvancedProtocol(p)) {
+                updateProxyProtocolUI();
+                return;
+            }
+            if (c.uuid) document.getElementById("proxy-cfg-uuid").value = c.uuid;
+            if (c.has_uuid && !c.uuid) {
+                document.getElementById("proxy-uuid-hint").textContent = "已保存 UUID；留空保持不变";
+            }
+            if (c.sni) document.getElementById("proxy-cfg-sni").value = c.sni;
+            if (c.alpn) document.getElementById("proxy-cfg-alpn").value = Array.isArray(c.alpn) ? c.alpn.join(",") : String(c.alpn);
+            if (c.fp) document.getElementById("proxy-cfg-fp").value = c.fp;
+            document.getElementById("proxy-cfg-insecure").checked = Boolean(c.insecure);
+
+            if (p === 'vless') {
+                document.getElementById("proxy-cfg-security").value = c.security || "none";
+                document.getElementById("proxy-cfg-flow").value = c.flow || "";
+                document.getElementById("proxy-cfg-pkt").value = c.packet_encoding || "";
+                document.getElementById("proxy-cfg-pbk").value = c.pbk || "";
+                document.getElementById("proxy-cfg-sid").value = c.sid || "";
+                document.getElementById("proxy-cfg-spx").value = c.spx || "";
+            } else if (p === 'vmess') {
+                document.getElementById("proxy-cfg-security").value = c.security === 'tls' ? 'tls' : 'none';
+                document.getElementById("proxy-cfg-vmess-cipher").value = c.cipher || "auto";
+                document.getElementById("proxy-cfg-vmess-aid").value = String(c.alter_id || 0);
+            } else if (p === 'hysteria2') {
+                document.getElementById("proxy-cfg-obfs").value = c.obfs || "";
+                document.getElementById("proxy-cfg-obfs-pwd").value = c.obfs_password || "";
+                document.getElementById("proxy-cfg-up").value = c.up_mbps ? String(c.up_mbps) : "";
+                document.getElementById("proxy-cfg-down").value = c.down_mbps ? String(c.down_mbps) : "";
+                document.getElementById("proxy-cfg-mport").value = c.mport || "";
+                document.getElementById("proxy-cfg-pin").value = c.pin_sha256 || "";
+            } else if (p === 'tuic') {
+                document.getElementById("proxy-cfg-tuic-cc").value = c.congestion_control || "bbr";
+                document.getElementById("proxy-cfg-tuic-udp").value = c.udp_relay_mode || "native";
+                document.getElementById("proxy-cfg-tuic-disable-sni").checked = Boolean(c.disable_sni);
+                document.getElementById("proxy-cfg-tuic-0rtt").checked = Boolean(c.zero_rtt_handshake);
+            } else if (p === 'anytls') {
+                document.getElementById("proxy-cfg-anytls-check").value = c.idle_session_check_interval || "";
+                document.getElementById("proxy-cfg-anytls-timeout").value = c.idle_session_timeout || "";
+                document.getElementById("proxy-cfg-anytls-min").value = c.min_idle_session !== undefined && c.min_idle_session !== null ? String(c.min_idle_session) : "";
+            } else if (p === 'shadowsocks') {
+                const methodSel = document.getElementById("proxy-cfg-ss-method");
+                const m = c.method || "2022-blake3-aes-128-gcm";
+                if (![...methodSel.options].some(o => o.value === m)) methodSel.appendChild(new Option(m, m));
+                methodSel.value = m;
+                document.getElementById("proxy-cfg-ss-plugin").value = c.plugin || "";
+                document.getElementById("proxy-cfg-ss-opts").value = c.plugin_opts || "";
+                document.getElementById("proxy-cfg-ss-uot").checked = Boolean(c.uot);
+            }
+
+            if (['vless', 'trojan', 'vmess'].includes(p)) {
+                document.getElementById("proxy-cfg-transport").value = c.transport || "tcp";
+                document.getElementById("proxy-cfg-tr-host").value = c.host || "";
+                document.getElementById("proxy-cfg-tr-path").value = c.path || "";
+                document.getElementById("proxy-cfg-tr-svc").value = c.service_name || "";
+                document.getElementById("proxy-cfg-tr-mode").value = c.mode || "";
+            }
+            updateProxyProtocolUI();
+        }
+
+        function readProxyFormConfig(proto) {
+            const p = ProxyEditor.normalizeProtocol(proto);
+            if (!isAdvancedProtocol(p)) return undefined;
+            const cfg = {};
+            const val = id => (document.getElementById(id)?.value || "").trim();
+            const checked = id => Boolean(document.getElementById(id)?.checked);
+
+            if (['vless', 'vmess', 'tuic'].includes(p)) {
+                const uid = val("proxy-cfg-uuid");
+                if (uid) cfg.uuid = uid;
+            }
+            if (['vless', 'hysteria2', 'tuic', 'trojan', 'vmess', 'anytls'].includes(p)) {
+                const sni = val("proxy-cfg-sni");
+                const alpn = val("proxy-cfg-alpn").split(",").map(s => s.trim()).filter(Boolean);
+                const fp = val("proxy-cfg-fp");
+                if (sni) cfg.sni = sni;
+                if (alpn.length) cfg.alpn = alpn;
+                if (fp && !['hysteria2', 'tuic'].includes(p)) cfg.fp = fp;
+                if (checked("proxy-cfg-insecure")) cfg.insecure = true;
+            }
+            if (p === 'vless') {
+                const sec = val("proxy-cfg-security") || "none";
+                if (sec !== "none") cfg.security = sec;
+                const flow = val("proxy-cfg-flow");
+                const pkt = val("proxy-cfg-pkt");
+                if (flow) cfg.flow = flow;
+                if (pkt) cfg.packet_encoding = pkt;
+                if (sec === 'reality') {
+                    delete cfg.insecure;
+                    const pbk = val("proxy-cfg-pbk");
+                    const sid = val("proxy-cfg-sid");
+                    const spx = val("proxy-cfg-spx");
+                    if (pbk) cfg.pbk = pbk;
+                    if (sid) cfg.sid = sid;
+                    if (spx) cfg.spx = spx;
+                }
+            } else if (p === 'vmess') {
+                const sec = val("proxy-cfg-security");
+                if (sec === 'tls') cfg.security = 'tls';
+                const cipher = val("proxy-cfg-vmess-cipher") || "auto";
+                if (cipher !== "auto") cfg.cipher = cipher;
+                const aid = Number(val("proxy-cfg-vmess-aid") || 0);
+                if (aid > 0) cfg.alter_id = aid;
+            } else if (p === 'hysteria2') {
+                const obfs = val("proxy-cfg-obfs");
+                if (obfs) {
+                    cfg.obfs = obfs;
+                    const opwd = val("proxy-cfg-obfs-pwd");
+                    if (opwd) cfg.obfs_password = opwd;
+                }
+                const up = Number(val("proxy-cfg-up") || 0);
+                const down = Number(val("proxy-cfg-down") || 0);
+                const mport = val("proxy-cfg-mport");
+                const pin = val("proxy-cfg-pin");
+                if (up > 0) cfg.up_mbps = up;
+                if (down > 0) cfg.down_mbps = down;
+                if (mport) cfg.mport = mport;
+                if (pin) cfg.pin_sha256 = pin;
+            } else if (p === 'tuic') {
+                cfg.congestion_control = val("proxy-cfg-tuic-cc") || "bbr";
+                cfg.udp_relay_mode = val("proxy-cfg-tuic-udp") || "native";
+                if (checked("proxy-cfg-tuic-disable-sni")) cfg.disable_sni = true;
+                if (checked("proxy-cfg-tuic-0rtt")) cfg.zero_rtt_handshake = true;
+            } else if (p === 'anytls') {
+                const checkInt = val("proxy-cfg-anytls-check");
+                const idleTo = val("proxy-cfg-anytls-timeout");
+                const minIdle = val("proxy-cfg-anytls-min");
+                if (checkInt) cfg.idle_session_check_interval = checkInt;
+                if (idleTo) cfg.idle_session_timeout = idleTo;
+                if (minIdle !== "") cfg.min_idle_session = Number(minIdle);
+            } else if (p === 'shadowsocks') {
+                cfg.method = val("proxy-cfg-ss-method") || "2022-blake3-aes-128-gcm";
+                const plugin = val("proxy-cfg-ss-plugin");
+                const opts = val("proxy-cfg-ss-opts");
+                if (plugin) cfg.plugin = plugin;
+                if (opts) cfg.plugin_opts = opts;
+                if (checked("proxy-cfg-ss-uot")) cfg.uot = true;
+            }
+
+            if (['vless', 'trojan', 'vmess'].includes(p)) {
+                const tr = val("proxy-cfg-transport") || "tcp";
+                if (tr !== "tcp") cfg.transport = tr;
+                const trHost = val("proxy-cfg-tr-host");
+                const trPath = val("proxy-cfg-tr-path");
+                const trSvc = val("proxy-cfg-tr-svc");
+                const trMode = val("proxy-cfg-tr-mode");
+                if (trHost) cfg.host = trHost;
+                if (trPath) cfg.path = trPath;
+                if (trSvc) cfg.service_name = trSvc;
+                if (trMode) cfg.mode = trMode;
+            }
+            return cfg;
         }
 
         function mergeProxiesIntoStatus(added) {
@@ -611,12 +1029,15 @@ let currentStatus = null;
             currentEditingProxyId = null;
             currentEditingProxyHasPassword = false;
             currentEditingProxySavedPassword = "";
+            currentEditingProxySavedUuid = "";
+            currentEditingProxySavedObfsPassword = "";
             originalProxyLink = "";
             proxyNameBeforeEdit = "";
             proxyReturnTargetSelectId = null;
             document.getElementById("proxy-links").value = "";
             document.getElementById("proxy-in-pass").value = "";
             document.getElementById("proxy-in-pass").type = "password";
+            resetAdvancedFormFields();
             resetProxyConvertHint();
         }
 
@@ -636,14 +1057,17 @@ let currentStatus = null;
             currentEditingProxyId = null;
             currentEditingProxyHasPassword = false;
             currentEditingProxySavedPassword = "";
+            currentEditingProxySavedUuid = "";
+            currentEditingProxySavedObfsPassword = "";
             originalProxyLink = "";
             proxyNameBeforeEdit = "";
             proxyReturnTargetSelectId = options.returnSelectId || null;
             resetProxyConvertHint();
+            resetAdvancedFormFields();
             document.getElementById("proxy-modal-title").textContent = "添加出站代理节点";
             document.getElementById("proxy-identity").style.display = "none";
             document.getElementById("proxy-password-actions").style.display = "none";
-            document.getElementById("proxy-links-label").textContent = "节点链接（每行一个）";
+            document.getElementById("proxy-links-label").textContent = "节点链接（每行一个，支持 Base64 订阅）";
             for (const id of ["proxy-links","proxy-in-name","proxy-in-host","proxy-in-port","proxy-in-user","proxy-in-pass"]) document.getElementById(id).value = "";
             const protocolSelect=document.getElementById("proxy-in-proto");
             protocolSelect.querySelector('[data-legacy]')?.remove();
@@ -652,6 +1076,8 @@ let currentStatus = null;
             document.getElementById("proxy-in-pass").type = "password";
             document.getElementById("proxy-in-pass").placeholder = "可留空";
             document.getElementById("proxy-clear-password").checked = false;
+            populateUpstreamProxySelect(null, "");
+            updateProxyProtocolUI();
             document.getElementById("proxy-save-button").textContent = "保存节点";
             PortalUI.open("modal-proxy");
         }
@@ -665,14 +1091,23 @@ let currentStatus = null;
             document.getElementById("proxy-id").value = proxy.id;
             document.getElementById("proxy-created").textContent = proxy.created_at || "-";
             document.getElementById("proxy-updated").textContent = proxy.updated_at || proxy.created_at || "-";
-            document.getElementById("proxy-bound").textContent = data.bound_profiles.map(p => p.name + "（" + p.id + "）").join("、") || "未绑定";
+            const boundText = (data.bound_profiles || []).map(p => p.name + "（" + p.id + "）").join("、") || "未绑定";
+            const depText = (data.dependent_proxies || []).length
+                ? "；被下游节点作为跳板：" + data.dependent_proxies.map(d => d.name).join("、")
+                : "";
+            document.getElementById("proxy-bound").textContent = boundText + depText;
             document.getElementById("proxy-links-label").textContent = "当前节点链接（可复制或替换，ID 保持不变）";
             originalProxyLink = proxy.link;
             currentEditingProxyHasPassword = Boolean(proxy.has_password);
             try {
-                currentEditingProxySavedPassword = ProxyEditor.parseLink(originalProxyLink, proxy.name, { allowLegacy: true }).password || "";
+                const parsedSaved = ProxyEditor.parseLink(originalProxyLink, proxy.name, { allowLegacy: true });
+                currentEditingProxySavedPassword = parsedSaved.password || "";
+                currentEditingProxySavedUuid = parsedSaved.config?.uuid || "";
+                currentEditingProxySavedObfsPassword = parsedSaved.config?.obfs_password || "";
             } catch {
                 currentEditingProxySavedPassword = "";
+                currentEditingProxySavedUuid = "";
+                currentEditingProxySavedObfsPassword = "";
             }
             document.getElementById("proxy-links").value = originalProxyLink;
             document.getElementById("proxy-in-name").value = proxy.name;
@@ -692,6 +1127,8 @@ let currentStatus = null;
             document.getElementById("proxy-password-status").textContent = proxy.has_password ? "已保存密码；留空不修改" : "未保存密码";
             document.getElementById("proxy-password-reveal").textContent = "查看已保存密码";
             document.getElementById("proxy-password-reveal").disabled = !proxy.has_password;
+            fillProxyFormConfig(protocol, proxy.config || {});
+            populateUpstreamProxySelect(proxy.id, proxy.upstream_proxy_id || "");
             document.getElementById("proxy-save-button").textContent = "保存修改";
             document.getElementById("proxy-in-name").focus();
         }
@@ -727,15 +1164,16 @@ let currentStatus = null;
                 }
                 document.getElementById("proxy-in-host").value = parsed.host;
                 document.getElementById("proxy-in-port").value = String(parsed.port);
-                document.getElementById("proxy-in-user").value = parsed.username;
+                document.getElementById("proxy-in-user").value = parsed.username || "";
                 const clearCheckbox = document.getElementById("proxy-clear-password");
                 if (parsed.password !== "") {
                     document.getElementById("proxy-in-pass").value = parsed.password;
                     clearCheckbox.checked = false;
                 } else {
                     document.getElementById("proxy-in-pass").value = "";
-                    clearCheckbox.checked = Boolean(currentEditingProxyId && currentEditingProxyHasPassword);
+                    clearCheckbox.checked = Boolean(currentEditingProxyId && currentEditingProxyHasPassword && !isAdvancedProtocol(parsed.protocol));
                 }
+                fillProxyFormConfig(parsed.protocol, parsed.config || {});
                 setProxyConvertHint("✅ 已将上方链接解析并填入下方表单，可直接保存");
             } catch (error) {
                 resetProxyConvertHint();
@@ -746,18 +1184,23 @@ let currentStatus = null;
             PortalUI.clearError("modal-proxy");
             const protocolSelect = document.getElementById("proxy-in-proto");
             const allowLegacy = Boolean(currentEditingProxyId && protocolSelect.dataset.savedProtocol);
+            const proto = protocolSelect.value || protocolSelect.dataset.savedProtocol || "socks5";
             const fields = {
                 name: document.getElementById("proxy-in-name").value,
-                protocol: protocolSelect.value || protocolSelect.dataset.savedProtocol || "socks5",
+                protocol: proto,
                 host: document.getElementById("proxy-in-host").value,
                 port: document.getElementById("proxy-in-port").value,
                 username: document.getElementById("proxy-in-user").value,
                 password: document.getElementById("proxy-in-pass").value,
                 clear_password: document.getElementById("proxy-clear-password").checked,
             };
+            const cfg = readProxyFormConfig(proto);
+            if (cfg !== undefined) fields.config = cfg;
             const savedPassword = (currentEditingProxyId && currentEditingProxyHasPassword) ? currentEditingProxySavedPassword : "";
+            const savedUuid = currentEditingProxyId ? currentEditingProxySavedUuid : "";
+            const savedObfsPassword = currentEditingProxyId ? currentEditingProxySavedObfsPassword : "";
             try {
-                const generated = ProxyEditor.buildLink(fields, { allowLegacy, savedPassword });
+                const generated = ProxyEditor.buildLink(fields, { allowLegacy, savedPassword, savedUuid, savedObfsPassword });
                 document.getElementById("proxy-links").value = generated;
                 proxyNameBeforeEdit = fields.name.trim();
                 setProxyConvertHint("✅ 已根据下方表单生成上方链接，可直接保存");
@@ -829,15 +1272,22 @@ let currentStatus = null;
         async function saveProxy() {
             const links = document.getElementById("proxy-links").value.trim();
             const button = document.getElementById("proxy-save-button");
+            const upstream_proxy_id = document.getElementById("proxy-in-upstream")?.value || "";
             PortalUI.clearError("modal-proxy");
             if (currentEditingProxyId) {
-                const fields = {name:document.getElementById("proxy-in-name").value,
-                        protocol:document.getElementById("proxy-in-proto").value || document.getElementById("proxy-in-proto").dataset.savedProtocol,
-                        host:document.getElementById("proxy-in-host").value,
-                        port:document.getElementById("proxy-in-port").value,
-                        username:document.getElementById("proxy-in-user").value,
-                        password:document.getElementById("proxy-in-pass").value,
-                        clear_password:document.getElementById("proxy-clear-password").checked};
+                const proto = document.getElementById("proxy-in-proto").value || document.getElementById("proxy-in-proto").dataset.savedProtocol;
+                const fields = {
+                    name: document.getElementById("proxy-in-name").value,
+                    protocol: proto,
+                    host: document.getElementById("proxy-in-host").value,
+                    port: document.getElementById("proxy-in-port").value,
+                    username: document.getElementById("proxy-in-user").value,
+                    password: document.getElementById("proxy-in-pass").value,
+                    clear_password: document.getElementById("proxy-clear-password").checked,
+                    upstream_proxy_id,
+                };
+                const cfg = readProxyFormConfig(proto);
+                if (cfg !== undefined) fields.config = cfg;
                 const data = ProxyEditor.buildUpdate(currentEditingProxyId, originalProxyLink, links, fields);
                 button.disabled = true;
                 try {
@@ -853,6 +1303,7 @@ let currentStatus = null;
             const port = document.getElementById("proxy-in-port").value;
             const username = document.getElementById("proxy-in-user").value;
             const password = document.getElementById("proxy-in-pass").value;
+            const cfg = readProxyFormConfig(proto);
 
             if (!links && (!name || !host || !port)) {
                 PortalUI.showError("modal-proxy", "请填写节点链接，或完整填写节点名称、主机和端口！");
@@ -867,9 +1318,14 @@ let currentStatus = null;
                     for (const [key,value] of Object.entries({name,host,port,username,password})) {
                         if (value !== "") manual[key] = value;
                     }
-                    if (Object.keys(manual).length) {
-                        manual.protocol = proto;
-                        const res = await fetch("/__suite/api/proxies", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...manual,link:links})});
+                    if (Object.keys(manual).length || upstream_proxy_id) {
+                        if (Object.keys(manual).length) {
+                            manual.protocol = proto;
+                            if (cfg !== undefined) manual.config = cfg;
+                        }
+                        const payload = { ...manual, link: links };
+                        if (upstream_proxy_id) payload.upstream_proxy_id = upstream_proxy_id;
+                        const res = await fetch("/__suite/api/proxies", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
                         const data = await res.json();
                         if (data.proxy) createdProxies = [data.proxy];
                     } else {
@@ -878,10 +1334,13 @@ let currentStatus = null;
                         createdProxies = data.proxies || [];
                     }
                 } else {
+                    const payload = { name, protocol: proto, host, port, username, password };
+                    if (cfg !== undefined) payload.config = cfg;
+                    if (upstream_proxy_id) payload.upstream_proxy_id = upstream_proxy_id;
                     const res = await fetch("/__suite/api/proxies", {
                         method: "POST",
                         headers: {"Content-Type": "application/json"},
-                        body: JSON.stringify({ name, protocol: proto, host, port, username, password })
+                        body: JSON.stringify(payload)
                     });
                     const data = await res.json();
                     if (data.proxy) createdProxies = [data.proxy];
@@ -1193,7 +1652,10 @@ let currentStatus = null;
             document.getElementById("export-include-proxy").checked = false;
             document.getElementById("export-include-proxy").disabled = !proxy;
             document.getElementById("export-include-history").checked = false;
-            document.getElementById("export-proxy-detail").textContent = proxy ? proxy.name + " · " + proxy.protocol + "://" + proxy.host + ":" + proxy.port : "无对应代理";
+            const exportChain = Array.isArray(proxy?.chain_names) && proxy.chain_names.length > 1
+                ? "（链式：" + proxy.chain_names.join(" → ") + "）"
+                : "";
+            document.getElementById("export-proxy-detail").textContent = proxy ? proxy.name + " · " + proxy.protocol + "://" + proxy.host + ":" + proxy.port + exportChain : "无对应代理";
             chooseExportFormat('suite');
             PortalUI.open("modal-export-profile");
         }
@@ -1283,7 +1745,10 @@ let currentStatus = null;
                 document.querySelector('input[name="history-mode"][value="merge"]').checked=true;
                 document.getElementById("import-history-detail").textContent=preview.has_history?'包含 '+preview.history_files+' 个聊天文件；默认不导入。':'无聊天文件';
                 updateImportHistoryChoice();
-                document.getElementById("import-proxy-detail").textContent = (preview.proxy_count > 1 ? '有 ' + preview.proxy_count + ' 个账号附带代理，选择后逐一绑定。示例：' : '') + (preview.has_proxy ? preview.proxy.name + " · " + preview.proxy.protocol + "://" + preview.proxy.host + ":" + preview.proxy.port : '无代理文件');
+                const previewChain = Array.isArray(preview.proxy?.chain_names) && preview.proxy.chain_names.length > 1
+                    ? "（链式：" + preview.proxy.chain_names.join(" → ") + "）"
+                    : "";
+                document.getElementById("import-proxy-detail").textContent = (preview.proxy_count > 1 ? '有 ' + preview.proxy_count + ' 个账号附带代理，选择后逐一绑定。示例：' : '') + (preview.has_proxy ? preview.proxy.name + " · " + preview.proxy.protocol + "://" + preview.proxy.host + ":" + preview.proxy.port + previewChain : '无代理文件');
                 PortalUI.open("modal-import-profile");
                 showTransferStatus("请选择是否导入附带代理和聊天记录",{phase:'waiting',persistent:true});
             } catch (error) { SuiteTransfer.fail(error); }
@@ -1459,5 +1924,6 @@ let currentStatus = null;
         }
 
         fetchStatus();
+        fetchSingBoxStatus();
         setInterval(fetchStatus, 2000);
         document.addEventListener('visibilitychange',()=>{if(!document.hidden)fetchStatus();});

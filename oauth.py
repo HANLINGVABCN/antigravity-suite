@@ -76,7 +76,8 @@ async def google_api(request, s, path, data):
                   code=code, code_verifier=info['verifier'], grant_type='authorization_code', redirect_uri=info['redirect_uri'])
     if client_secret:params['client_secret']=client_secret
     s.pending_oauth.pop(state, None)
-    async with OutboundProxy(s.proxies.get_proxy_url(px) if px else None) as bridge, aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), trust_env=False) as client:
+    proxy_target = s.proxies.resolve_target(px, config=getattr(s, 'cfg', None)) if px else None
+    async with OutboundProxy(proxy_target, data_dir=getattr(s, 'data', None), config=getattr(s, 'cfg', None)) as bridge, aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), trust_env=False) as client:
         async with client.post('https://oauth2.googleapis.com/token', data=params,proxy=bridge.url) as response:
             token = await response.json()
             if response.status != 200 or not token.get('access_token'):
