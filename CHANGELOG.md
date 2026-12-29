@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.1 — 2026-12-29
+
+- **修复 Windows 在线下载/更新 `sing-box.exe` 时临时文件缺少 `.exe` 后缀导致自检失败的问题**：
+  - [singbox_runtime.py](singbox_runtime.py)：`_install_binary_atomically` 创建临时落盘文件时保留目标文件扩展名（`suffix=target_path.suffix`），确保 Windows 下执行 `sing-box.exe version` 自检正常通过。
+  - [tests/test_proxy_protocols.py](tests/test_proxy_protocols.py)、[tests/test_node_identity.py](tests/test_node_identity.py)：补齐 Windows `.exe` 后缀原子安装回归校验，并消除 `updated_at` 跨秒边界导致的测试偶发抖动。
+
 ## 0.14.0 — 2026-12-29
 
 - **原生内置正式翻墙协议与链式代理支持（Linux 与 Windows 本地版通用，告别手动本地转发与 SS 被墙痛点）**：

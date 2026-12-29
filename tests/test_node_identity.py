@@ -261,6 +261,7 @@ def test_link_and_fields_must_match_before_node_is_saved(tmp_path):
     fields=dict(name='N',protocol='http',host='node.example',port='8080',username='user',password='',clear_password=False,link=link)
     nodes.update_proxy(node['id'],fields)
     assert node['id']==original['id'] and node['password']=='private-password'
+    saved_node=copy.deepcopy(node)
     disk=nodes.file_path
     saved_disk=__import__('pathlib').Path(disk).read_bytes()
     for key,value in [('protocol','socks5'),('host','other.example'),('port',8888),('username','other'),('password','a-new-secret'),('clear_password',True)]:
@@ -271,7 +272,7 @@ def test_link_and_fields_must_match_before_node_is_saved(tmp_path):
         assert 'private-password' not in str(error.value) and 'a-new-secret' not in str(error.value)
     with pytest.raises(ValueError,match='不一致'):
         nodes.update_proxy(node['id'],dict(fields,name='Different',link=link.rsplit('#',1)[0]+'#ManuallyChanged'))
-    assert node==original and __import__('pathlib').Path(disk).read_bytes()==saved_disk
+    assert node==saved_node and __import__('pathlib').Path(disk).read_bytes()==saved_disk
     nodes.update_proxy(node['id'],dict(fields,name='New',host='other.example',password='changed',link='http://user:changed@other.example:8080#New'))
     assert node['id']==original['id'] and node['created_at']==original['created_at'] and node['host']=='other.example'
 

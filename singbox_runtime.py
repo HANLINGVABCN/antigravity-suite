@@ -404,7 +404,11 @@ class SingBoxManager:
 
     def _install_binary_atomically(self, binary_bytes: bytes, target_path: Path) -> None:
         ensure_private_dir(target_path.parent, mode=0o700)
-        fd, tmp_name = tempfile.mkstemp(dir=target_path.parent, prefix='.sing-box-install-')
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target_path.parent,
+            prefix='.sing-box-install-',
+            suffix=target_path.suffix,
+        )
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, 'wb') as stream:

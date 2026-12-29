@@ -437,8 +437,10 @@ def test_singbox_bridge_lifecycle_config_security_and_error_redaction(tmp_path, 
     assert 'dns' not in cfg_111 and 'default_domain_resolver' not in cfg_111['route']
 
 
-def test_singbox_manager_archive_extraction_and_install_atomicity(tmp_path):
+def test_singbox_manager_archive_extraction_and_install_atomicity(tmp_path, monkeypatch):
     """Verify safe tar.gz/zip extraction, symlink rejection, and atomic version-checked install."""
+    import singbox_runtime
+
     src_dir = tmp_path / 'src'
     src_dir.mkdir()
     fake_bin = _make_fake_singbox(src_dir, version='1.12.5')
@@ -458,6 +460,19 @@ def test_singbox_manager_archive_extraction_and_install_atomicity(tmp_path):
 
     extracted = SingBoxManager._extract_binary_bytes(buf.getvalue(), 'tar.gz', bin_name)
     assert extracted == bin_bytes
+
+    if os.name == 'nt':
+        # On Windows _make_fake_singbox creates a .cmd script rather than a PE .exe;
+        # assert the installer preserves the .exe suffix on the staged temp file during self-check.
+        probed_paths = []
+
+        def fake_probe(path):
+            p = Path(path)
+            probed_paths.append(p)
+            assert p.suffix.lower() == '.exe'
+            return '1.12.5' if p.read_bytes() == bin_bytes else ''
+
+        monkeypatch.setattr(singbox_runtime, '_probe_binary_version', fake_probe)
 
     # Atomic install into managed <data_dir>/bin/
     data_dir = tmp_path / 'data'
