@@ -9,14 +9,24 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from platform_support.fs import ensure_private_dir
 from service_control import control
 
 METADATA_FILES=('config.json','profiles.json','proxies.json','shared-native-runtime.json','login-session-state.json')
+
+
+def ensure_private_dir(path, mode=0o700):
+    """Self-contained stdlib dir creation (no external package imports in detached worker)."""
+    target = Path(path)
+    if sys.platform == 'win32':
+        target.mkdir(parents=True, exist_ok=True)
+    else:
+        target.mkdir(parents=True, exist_ok=True, mode=mode)
+    return target
 
 
 def _same_mount(left, right):
@@ -283,6 +293,7 @@ if __name__=='__main__':
         plan=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
         run_update(plan)
     except Exception:
+        traceback.print_exc(file=sys.stderr)
         if plan:
             progress(plan,'error','可能是更新任务校验或恢复过程异常，请检查服务状态和私有备份')
             lock=Path(plan['data'])/'updates/update.lock'

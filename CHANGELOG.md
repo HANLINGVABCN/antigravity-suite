@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.14.4 — 2026-12-29
+
+- **修复 Linux / Supervisor 网页版在线更新崩溃导致永久卡在「更新中」且无法切换账号的问题**：
+  - [update_worker.py](update_worker.py)：移除顶层 `from platform_support.fs import ensure_private_dir` 外部依赖，改为纯标准库自包含实现，并在顶层异常退出时将回溯输出至私有 `worker.log`，彻底杜绝独立更新目录启动报 `ModuleNotFoundError: No module named 'platform_support'`。
+  - [suite_updater.py](suite_updater.py)、[service_control.py](service_control.py)：准备更新任务目录时一并复制 `platform_support/`；Supervisor 方式启动更新子进程时检测即时退出并记录真实 `worker_pid`；新增运行期僵尸更新任务自愈逻辑（worker 意外退出后自动落盘错误状态并释放 `update.lock`，不再永久阻塞切号与配置修改）。
+- **修复 Windows 本地模式点击查额度、预热与无窗检测频繁报错的问题**：
+  - [outbound_proxy.py](outbound_proxy.py)、[quota_service.py](quota_service.py)、[diagnostics.py](diagnostics.py)、[suite_updater.py](suite_updater.py)：新增 `resolve_local_system_proxy` 与统一 `open_request_proxy` 代理上下文，Windows 本地模式下未绑定独立节点的档案自动读取可达的 WinINET 系统代理（排除 Suite 自身 `shared_proxy_port`，严格保持已绑定节点账号零直连/零串流隔离）。
+  - [quota_service.py](quota_service.py)、[proxy_manager.py](proxy_manager.py)、[diagnostics.py](diagnostics.py)、[server.py](server.py)：查额度与预热优先复用当前活跃账号已存活的 `OutboundProxy`/`sing-box` 桥接，并将整次预热、校验与回刷合并在同一连接/代理桥内完成（消除重复冷启多个 `sing-box` 与反复请求 `api.ipify.org` 导致的超时误报）；代理测速新增多端点回退并放宽链式代理超时；无窗 OAuth 检测与额度/预热异常透出脱敏后的真实原因并记录服务日志。
+  - [tests/test_updater.py](tests/test_updater.py)、[tests/test_quota_warmup.py](tests/test_quota_warmup.py)：新增孤立目录 worker 启动、启动失败释放锁、运行期僵尸任务自愈、WinINET 系统代理识别与单桥复用回归测试。
+
 ## 0.14.3 — 2026-12-29
 
 - **修复 `/__suite/*.js` 静态脚本响应头未显式声明 `charset=utf-8` 导致无 `<meta charset>` 页面中外链提示框中文乱码的问题**：

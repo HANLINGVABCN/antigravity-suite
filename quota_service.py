@@ -23,7 +23,7 @@ import aiohttp
 from account_storage import archive_bytes, parse_token_bytes, read_working_bytes, write_bytes
 from config import atomic_json
 from oauth_registration import resolve_registration
-from outbound_proxy import OutboundProxy
+from outbound_proxy import OutboundProxy, open_request_proxy
 
 BASELINE_HUB_VERSION = '2.34.0'
 BASELINE_HUB_CL = '1026637980'
@@ -576,7 +576,19 @@ def _token_needs_refresh(stored):
         return True
 
 
-async def _ensure_access_token(state, p_id, client, bridge_url):
+def _format_network_error(exc, used_proxy_kind='direct', context='请求 Google 服务'):
+    detail = str(exc or '').strip()
+    if not detail:
+        detail = type(exc).__name__
+    detail = re.sub(r'://[^/\s@]+@', '://***@', detail)[:140]
+    if used_proxy_kind == 'bound':
+        return f'绑定的代理节点连接失败或超时（{context}：{detail}），已阻止改走直连，请检查代理节点状态'
+    if used_proxy_kind == 'system':
+        return f'通过系统代理{context}失败或超时（{detail}），请检查系统代理或为该档案绑定独立节点'
+    return f'{context}失败或超时（{detail}），请检查网络、开启系统代理或为该档案绑定代理节点'
+
+
+async def _ensure_access_token(state, p_id, client, bridge_url, used_proxy_kind='direct'):
     profile, stored = _load_profile_token(state, p_id)
     tok = stored.setdefault('token', {})
     email = str(stored.get('id_token_email') or profile.get('email') or '').strip()
@@ -600,11 +612,16 @@ async def _ensure_access_token(state, p_id, client, bridge_url):
     if client_secret:
         params['client_secret'] = client_secret
 
-    async with client.post('https://oauth2.googleapis.com/token', data=params, proxy=bridge_url) as resp:
-        payload = await resp.json(content_type=None)
-        if resp.status != 200 or not isinstance(payload, dict) or not payload.get('access_token'):
-            err = payload.get('error_description') or payload.get('error') if isinstance(payload, dict) else resp.status
-            raise ValueError(f'Google 凭据续期失败（{err}）')
+    try:
+        async with client.post('https://oauth2.googleapis.com/token', data=params, proxy=bridge_url) as resp:
+            payload = await resp.json(content_type=None)
+            if resp.status != 200 or not isinstance(payload, dict) or not payload.get('access_token'):
+                err = payload.get('error_description') or payload.get('error') if isinstance(payload, dict) else resp.status
+                raise ValueError(f'Google 凭据续期失败（{err}）')
+    except ValueError:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+        raise ValueError(_format_network_error(exc, used_proxy_kind, '续期 Google 凭据')) from exc
 
     access_token = payload['access_token']
     expires_in = int(payload.get('expires_in', 3599))
@@ -684,34 +701,22 @@ async def _resolve_project_and_tier(client, bridge_url, access_token, user_agent
     return project_id, normalize_subscription_tier(raw_tier or 'free-tier'), raw_tier
 
 
-async def fetch_profile_quota(state, p_id):
-    """Fetch official tier, quota summary buckets (5h + weekly), and live available models."""
-    profile = state.profiles.get_profile(p_id)
-    if not profile:
-        raise ValueError('档案不存在')
-    proxy_target = state.proxy_target(profile) if hasattr(state, 'proxy_target') else state.proxy_url(profile)
-    if proxy_target:
-        probe = await asyncio.to_thread(state.proxies.test_proxy, profile['proxy_id'])
-        if not probe.get('ok'):
-            raise ValueError('绑定的代理节点不可用，已阻止查额度请求避免改走直连')
+async def _fetch_profile_quota_via(state, p_id, client, bridge_url, user_agent, used_proxy_kind='direct'):
+    access_token, email, stored_project, _ = await _ensure_access_token(
+        state, p_id, client, bridge_url, used_proxy_kind=used_proxy_kind
+    )
+    _, ide_type = resolve_account_fingerprint(email)
+    project_id, tier, raw_tier = await _resolve_project_and_tier(
+        client, bridge_url, access_token, user_agent, ide_type, fallback_project=stored_project
+    )
 
-    user_agent = await asyncio.to_thread(resolve_hub_user_agent, state.cfg)
-    async with OutboundProxy(proxy_target, data_dir=getattr(state, 'data', None), config=getattr(state, 'cfg', None)) as bridge, aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=20, sock_connect=10), trust_env=False
-    ) as client:
-        access_token, email, stored_project, _ = await _ensure_access_token(state, p_id, client, bridge.url)
-        _, ide_type = resolve_account_fingerprint(email)
-        project_id, tier, raw_tier = await _resolve_project_and_tier(
-            client, bridge.url, access_token, user_agent, ide_type, fallback_project=stored_project
-        )
-
-        req_body = {'project': project_id} if project_id else {}
-        summary_status, summary_data, _ = await _post_json_endpoints(
-            client, bridge.url, QUOTA_SUMMARY_ENDPOINTS, access_token, user_agent, req_body
-        )
-        models_status, models_data, _ = await _post_json_endpoints(
-            client, bridge.url, AVAILABLE_MODELS_ENDPOINTS, access_token, user_agent, req_body
-        )
+    req_body = {'project': project_id} if project_id else {}
+    summary_status, summary_data, _ = await _post_json_endpoints(
+        client, bridge_url, QUOTA_SUMMARY_ENDPOINTS, access_token, user_agent, req_body
+    )
+    models_status, models_data, _ = await _post_json_endpoints(
+        client, bridge_url, AVAILABLE_MODELS_ENDPOINTS, access_token, user_agent, req_body
+    )
 
     for st_code, payload in ((summary_status, summary_data), (models_status, models_data)):
         if st_code == 403 and isinstance(payload, str):
@@ -734,6 +739,9 @@ async def fetch_profile_quota(state, p_id):
                 }
 
     if summary_status != 200 and models_status != 200:
+        if not summary_status and not models_status:
+            raw_err = str(summary_data or models_data or '连接超时').strip()
+            raise ValueError(_format_network_error(raw_err, used_proxy_kind, '查询配额'))
         err_code = summary_status or models_status or '网络异常'
         raise ValueError(f'查询配额失败（HTTP {err_code}），请检查代理节点与账号授权状态')
 
@@ -744,6 +752,22 @@ async def fetch_profile_quota(state, p_id):
         raw_tier=raw_tier,
         project_id=project_id,
     )
+
+
+async def fetch_profile_quota(state, p_id):
+    """Fetch official tier, quota summary buckets (5h + weekly), and live available models."""
+    profile = state.profiles.get_profile(p_id)
+    if not profile:
+        raise ValueError('档案不存在')
+    proxy_target = state.proxy_target(profile) if hasattr(state, 'proxy_target') else state.proxy_url(profile)
+
+    user_agent = await asyncio.to_thread(resolve_hub_user_agent, state.cfg)
+    async with open_request_proxy(state, proxy_target, allow_system_proxy=True) as (bridge_url, used_proxy_kind), aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=30, sock_connect=15), trust_env=False
+    ) as client:
+        return await _fetch_profile_quota_via(
+            state, p_id, client, bridge_url, user_agent, used_proxy_kind=used_proxy_kind
+        )
 
 
 def _build_warmup_envelope(project_id, model_id, email, minimal_thinking=False):
@@ -893,80 +917,80 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
     if not profile:
         raise ValueError('档案不存在')
     proxy_target = state.proxy_target(profile) if hasattr(state, 'proxy_target') else state.proxy_url(profile)
-    if proxy_target:
-        probe = await asyncio.to_thread(state.proxies.test_proxy, profile['proxy_id'])
-        if not probe.get('ok'):
-            raise ValueError('绑定的代理节点不可用，已阻止预热请求避免改走直连')
 
-    # Ensure we have fresh model list & project_id so we never hit a retired, internal-enum, or unbilled flash-lite model.
-    cached = state.quotas.get(p_id) if isinstance(getattr(state, 'quotas', None), dict) else None
-    has_stale = _has_stale_warmup_models(cached)
-    if (
-        not cached
-        or cached.get('status') != 'ready'
-        or has_stale
-        or (time.time() - float(cached.get('fetched_at') or 0)) > 300
-    ):
-        cached = await fetch_profile_quota(state, p_id)
-    if cached.get('forbidden'):
-        raise ValueError(cached.get('error') or '账号受限（403），无法预热')
-
-    warmup_models = {
-        g: mid for g, mid in (cached.get('warmup_models') or {}).items()
-        if mid and not _is_internal_model_enum(mid)
-    }
-    raw_candidates = cached.get('warmup_candidates') if isinstance(cached.get('warmup_candidates'), dict) else {}
-    warmup_candidates = {}
-    for g, mids in raw_candidates.items():
-        if isinstance(mids, list):
-            cleaned = [m for m in mids if isinstance(m, str) and m.strip() and not _is_internal_model_enum(m)]
-            if cleaned:
-                warmup_candidates[g] = cleaned
-    if not warmup_models:
-        warmup_models = dict(FALLBACK_WARMUP_MODELS)
-
-    wanted_groups = ['gemini', 'claude'] if group == 'all' else [group]
-    # In non-force mode (e.g. batch "一键预热"), prefer groups whose 5h cycle hasn't started yet.
-    buckets = cached.get('buckets') or []
-    idle_groups = {
-        b.get('group')
-        for b in buckets
-        if b.get('window') == '5h' and b.get('needs_warmup')
-    }
-    target_groups = [g for g in wanted_groups if g in warmup_models]
-    if not force and idle_groups:
-        filtered = [g for g in target_groups if g in idle_groups]
-        if filtered:
-            target_groups = filtered
-    elif not force and buckets and not idle_groups:
-        # All 5h buckets are already ticking; skip unnecessary token spend in batch mode.
-        refreshed = dict(cached)
-        refreshed['last_warmup'] = {
-            'at': time.time(),
-            'ok': True,
-            'skipped': True,
-            'summary': '所有模型组周期已在计时中，已跳过重复预热',
-            'results': [],
-        }
-        return refreshed
-
-    if not target_groups:
-        target_groups = [g for g in wanted_groups if g in FALLBACK_WARMUP_MODELS]
-
-    before_locked = {grp: _group_cycle_locked(cached, grp) for grp in target_groups}
     user_agent = await asyncio.to_thread(resolve_hub_user_agent, state.cfg)
     results = []
     latest_quota = None
 
-    async with OutboundProxy(proxy_target, data_dir=getattr(state, 'data', None), config=getattr(state, 'cfg', None)) as bridge, aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=25, sock_connect=10), trust_env=False
+    async with open_request_proxy(state, proxy_target, allow_system_proxy=True) as (bridge_url, used_proxy_kind), aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=35, sock_connect=15), trust_env=False
     ) as client:
-        access_token, email, stored_project, _ = await _ensure_access_token(state, p_id, client, bridge.url)
+        # Ensure we have fresh model list & project_id over the SAME single bridge/session.
+        cached = state.quotas.get(p_id) if isinstance(getattr(state, 'quotas', None), dict) else None
+        has_stale = _has_stale_warmup_models(cached)
+        if (
+            not cached
+            or cached.get('status') != 'ready'
+            or has_stale
+            or (time.time() - float(cached.get('fetched_at') or 0)) > 300
+        ):
+            cached = await _fetch_profile_quota_via(
+                state, p_id, client, bridge_url, user_agent, used_proxy_kind=used_proxy_kind
+            )
+        if cached.get('forbidden'):
+            raise ValueError(cached.get('error') or '账号受限（403），无法预热')
+
+        warmup_models = {
+            g: mid for g, mid in (cached.get('warmup_models') or {}).items()
+            if mid and not _is_internal_model_enum(mid)
+        }
+        raw_candidates = cached.get('warmup_candidates') if isinstance(cached.get('warmup_candidates'), dict) else {}
+        warmup_candidates = {}
+        for g, mids in raw_candidates.items():
+            if isinstance(mids, list):
+                cleaned = [m for m in mids if isinstance(m, str) and m.strip() and not _is_internal_model_enum(m)]
+                if cleaned:
+                    warmup_candidates[g] = cleaned
+        if not warmup_models:
+            warmup_models = dict(FALLBACK_WARMUP_MODELS)
+
+        wanted_groups = ['gemini', 'claude'] if group == 'all' else [group]
+        # In non-force mode (e.g. batch "一键预热"), prefer groups whose 5h cycle hasn't started yet.
+        buckets = cached.get('buckets') or []
+        idle_groups = {
+            b.get('group')
+            for b in buckets
+            if b.get('window') == '5h' and b.get('needs_warmup')
+        }
+        target_groups = [g for g in wanted_groups if g in warmup_models]
+        if not force and idle_groups:
+            filtered = [g for g in target_groups if g in idle_groups]
+            if filtered:
+                target_groups = filtered
+        elif not force and buckets and not idle_groups:
+            # All 5h buckets are already ticking; skip unnecessary token spend in batch mode.
+            refreshed = dict(cached)
+            refreshed['last_warmup'] = {
+                'at': time.time(),
+                'ok': True,
+                'skipped': True,
+                'summary': '所有模型组周期已在计时中，已跳过重复预热',
+                'results': [],
+            }
+            return refreshed
+
+        if not target_groups:
+            target_groups = [g for g in wanted_groups if g in FALLBACK_WARMUP_MODELS]
+
+        before_locked = {grp: _group_cycle_locked(cached, grp) for grp in target_groups}
+        access_token, email, stored_project, _ = await _ensure_access_token(
+            state, p_id, client, bridge_url, used_proxy_kind=used_proxy_kind
+        )
         project_id = cached.get('project_id') or stored_project
         if not project_id:
             _, ide_type = resolve_account_fingerprint(email)
             project_id, _, _ = await _resolve_project_and_tier(
-                client, bridge.url, access_token, user_agent, ide_type, fallback_project=stored_project
+                client, bridge_url, access_token, user_agent, ide_type, fallback_project=stored_project
             )
         for grp in target_groups:
             latest_quota = None
@@ -978,26 +1002,42 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
             was_idle = not before_locked.get(grp, False)
             for idx, model_id in enumerate(cand_list[:4]):
                 res = await _send_single_warmup(
-                    client, bridge.url, access_token, user_agent, project_id, model_id, email
+                    client, bridge_url, access_token, user_agent, project_id, model_id, email
                 )
                 if not res['ok']:
                     if res['status'] in (400, 404):
                         continue
+                    if res['status'] == 0:
+                        res['message'] = _format_network_error(res.get('message') or '连接超时', used_proxy_kind, '预热请求')
                     break
                 # If this group was idle, verify Google actually locked the quota cycle instead of faking success.
                 if was_idle:
                     if _WARMUP_VERIFY_DELAY > 0:
                         await asyncio.sleep(_WARMUP_VERIFY_DELAY)
-                    try:
-                        latest_quota = await fetch_profile_quota(state, p_id)
-                    except Exception:
-                        latest_quota = None
+                    verify_err = None
+                    for attempt in range(2):
+                        try:
+                            latest_quota = await _fetch_profile_quota_via(
+                                state, p_id, client, bridge_url, user_agent, used_proxy_kind=used_proxy_kind
+                            )
+                            verify_err = None
+                            break
+                        except Exception as exc:
+                            latest_quota = None
+                            verify_err = exc
+                            if attempt == 0 and _WARMUP_VERIFY_DELAY > 0:
+                                await asyncio.sleep(min(_WARMUP_VERIFY_DELAY, 0.6))
                     if latest_quota is not None and _group_cycle_locked(latest_quota, grp):
                         res['verified'] = True
                         if _group_models_locked(latest_quota, grp):
                             res['message'] = '已触发计费并锁定重置周期'
                         else:
                             res['message'] = '已锁定配额周期（客户端模型列表可能稍后同步）'
+                        break
+                    if verify_err is not None:
+                        res['verified'] = False
+                        res['ok'] = False
+                        res['message'] = f'预热请求已返回 200，但回查配额状态失败（{verify_err}），请稍后手动刷新额度确认'
                         break
                     # HTTP 200 returned, but the quota bucket still didn't start ticking; try next billed model.
                     res['verified'] = False
@@ -1012,16 +1052,18 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
             res['group'] = grp
             results.append(res)
 
-    # Re-fetch final quota if not just refreshed during verification.
-    if latest_quota is None:
-        if _WARMUP_VERIFY_DELAY > 0 and any(r['ok'] for r in results):
-            await asyncio.sleep(min(_WARMUP_VERIFY_DELAY, 0.6))
-        try:
-            updated = await fetch_profile_quota(state, p_id)
-        except Exception:
-            updated = dict(cached)
-    else:
-        updated = latest_quota
+        # Re-fetch final quota if not just refreshed during verification, reusing the SAME bridge/session.
+        if latest_quota is None:
+            if _WARMUP_VERIFY_DELAY > 0 and any(r['ok'] for r in results):
+                await asyncio.sleep(min(_WARMUP_VERIFY_DELAY, 0.6))
+            try:
+                updated = await _fetch_profile_quota_via(
+                    state, p_id, client, bridge_url, user_agent, used_proxy_kind=used_proxy_kind
+                )
+            except Exception:
+                updated = dict(cached)
+        else:
+            updated = latest_quota
 
     ok_count = sum(1 for r in results if r['ok'])
     parts = [f"{('Gemini' if r['group'] == 'gemini' else 'Claude/GPT')} {'✓' if r['ok'] else '✗'}" for r in results]

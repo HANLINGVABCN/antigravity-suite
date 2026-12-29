@@ -1,6 +1,8 @@
 import asyncio
 import datetime
 import json
+import logging
+import re
 import sys
 import time
 import tempfile
@@ -12,9 +14,16 @@ import aiohttp
 from account_storage import archive_bytes, working_file, write_bytes
 from auth_probe import auth_status
 from oauth_registration import resolve_registration
+from outbound_proxy import open_request_proxy
 from process_supervisor import ProcessSupervisor
 
 IS_WINDOWS = sys.platform == 'win32'
+
+
+def _sanitize_diag_error(exc):
+    detail = str(exc or '').strip() or type(exc).__name__
+    detail = re.sub(r'://[^/\s@]+@', '://***@', detail)
+    return detail[:140]
 
 
 async def _probe_inactive_windows_oauth(state, p_id, proxy_target, progress):
@@ -37,23 +46,28 @@ async def _probe_inactive_windows_oauth(state, p_id, proxy_target, progress):
     params = dict(client_id=client_id, refresh_token=refresh, grant_type='refresh_token')
     if client_secret:
         params['client_secret'] = client_secret
-    from outbound_proxy import OutboundProxy
-    async with OutboundProxy(proxy_target, data_dir=getattr(state, 'data', None), config=getattr(state, 'cfg', None)) as bridge, aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=20), trust_env=False
+    async with open_request_proxy(state, proxy_target, allow_system_proxy=True) as (bridge_url, used_proxy_kind), aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=25, sock_connect=15), trust_env=False
     ) as client:
-        async with client.post('https://oauth2.googleapis.com/token', data=params, proxy=bridge.url) as resp:
-            payload = await resp.json()
-            if resp.status != 200 or not payload.get('access_token'):
-                err = str(payload.get('error') or resp.status)
-                return dict(authorized=False, token_present=True, error_kind='oauth_error',
-                            reason='凭据刷新失败（' + err + '），可能已失效或需重新授权')
-        access_token = payload['access_token']
-        async with client.get('https://www.googleapis.com/oauth2/v2/userinfo',
-                              headers={'Authorization': 'Bearer ' + access_token}, proxy=bridge.url) as resp:
-            if resp.status != 200:
-                return dict(authorized=False, token_present=True, error_kind='userinfo_error',
-                            reason='Google 用户信息接口验证失败（HTTP ' + str(resp.status) + '）')
-            user = await resp.json()
+        try:
+            async with client.post('https://oauth2.googleapis.com/token', data=params, proxy=bridge_url) as resp:
+                payload = await resp.json(content_type=None)
+                if resp.status != 200 or not isinstance(payload, dict) or not payload.get('access_token'):
+                    err = str(payload.get('error_description') or payload.get('error') or resp.status) if isinstance(payload, dict) else str(resp.status)
+                    return dict(authorized=False, token_present=True, error_kind='oauth_error',
+                                reason='凭据刷新失败（' + err + '），可能已失效或需重新授权')
+            access_token = payload['access_token']
+            async with client.get('https://www.googleapis.com/oauth2/v2/userinfo',
+                                  headers={'Authorization': 'Bearer ' + access_token}, proxy=bridge_url) as resp:
+                if resp.status != 200:
+                    return dict(authorized=False, token_present=True, error_kind='userinfo_error',
+                                reason='Google 用户信息接口验证失败（HTTP ' + str(resp.status) + '）')
+                user = await resp.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            detail = _sanitize_diag_error(exc)
+            hint = '请检查绑定的代理节点状态' if used_proxy_kind == 'bound' else '请检查网络、开启系统代理或为该档案绑定代理节点'
+            return dict(authorized=False, token_present=True, error_kind='network_error',
+                        reason=f'OAuth 探活连接失败（{detail}），{hint}')
     expires_in = int(payload.get('expires_in', 3599))
     expiry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=expires_in)
     stored.setdefault('token', {})['access_token'] = access_token
@@ -85,10 +99,27 @@ async def run_detection(state, p_id):
         proxy_result = None
         if proxy:
             progress(dict(stage='proxy', reason='正在检查代理节点；配置已经保存'))
-            proxy_result = await asyncio.to_thread(state.proxies.test_proxy, profile['proxy_id'])
+            existing = getattr(state, 'outbound_bridge', None)
+            existing_url = getattr(state, 'engine_proxy_url', None)
+            reuse_url = (
+                existing_url
+                if isinstance(proxy, dict)
+                and proxy.get('signature')
+                and existing is not None
+                and existing_url
+                and getattr(existing, 'signature', '') == proxy.get('signature')
+                and existing.is_alive()
+                else None
+            )
+            if reuse_url and hasattr(state.proxies, 'test_proxy_via_url'):
+                proxy_result = await asyncio.to_thread(state.proxies.test_proxy_via_url, reuse_url)
+            else:
+                proxy_result = await asyncio.to_thread(state.proxies.test_proxy, profile['proxy_id'])
             if not proxy_result.get('ok'):
+                err_detail = str(proxy_result.get('error') or '').strip()
+                suffix = f'（{err_detail[:120]}）' if err_detail else ''
                 state.diagnostics[p_id] = dict(status='abnormal', severity='error', authorized=False,
-                    reason='可能是代理无法连接、节点鉴权失败或出口网络不稳定；请检查节点配置', checked_at=time.time())
+                    reason=f'代理节点检测失败{suffix}；请检查节点配置或出口网络后重试', checked_at=time.time())
                 return
 
         if p_id == state.active and state.supervisor.active_port:
@@ -99,9 +130,10 @@ async def run_detection(state, p_id):
                     proxy_ip=proxy_result.get('ip') if proxy_result else None)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                logging.warning('档案 %s 活跃检测异常: %s', p_id, _sanitize_diag_error(exc))
                 state.diagnostics[p_id] = dict(status='abnormal', severity='error', authorized=False,
-                    reason='可能是引擎连接或凭据读取异常；请检查运行日志和代理', checked_at=time.time())
+                    reason=f'检测引擎或凭据读取异常（{_sanitize_diag_error(exc)}）；请检查运行日志和代理', checked_at=time.time())
             return
 
         if IS_WINDOWS and not state.cfg.get('windows_windowed_detection'):
@@ -112,9 +144,10 @@ async def run_detection(state, p_id):
                     proxy_ip=proxy_result.get('ip') if proxy_result else None)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                logging.warning('档案 %s Windows 无窗探活异常: %s', p_id, _sanitize_diag_error(exc))
                 state.diagnostics[p_id] = dict(status='abnormal', severity='error', authorized=False,
-                    reason='可能是 OAuth 客户端配置、凭据或网络连接异常；请检查代理后重试', checked_at=time.time())
+                    reason=f'OAuth 无窗探活失败（{_sanitize_diag_error(exc)}）；请检查代理或重新授权后重试', checked_at=time.time())
             return
 
         temporary = None

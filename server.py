@@ -515,6 +515,7 @@ class SuiteState:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                logging.warning('档案 %s 查询配额失败：%s', target, exc)
                 failed=dict(prev)
                 failed.update(status='error',error=str(exc),fetched_at=time.time())
                 self.quotas[target]=failed
@@ -538,6 +539,7 @@ class SuiteState:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                logging.warning('档案 %s 预热失败：%s', target, exc)
                 failed=dict(prev)
                 failed.update(
                     status='ready' if prev.get('buckets') else 'error',

@@ -593,3 +593,92 @@ def test_windows_installer_script_uses_fast_decompression_and_skips_redundant_ru
     assert 'Check: HasAutoUpdateRelaunch' in iss
 
 
+def test_update_worker_imports_cleanly_in_isolated_directory_without_platform_support(tmp_path):
+    import subprocess
+    import sys
+    root = Path(__file__).parents[1]
+    isolated = tmp_path / 'isolated-job'
+    isolated.mkdir()
+    for name in ('update_worker.py', 'service_control.py'):
+        shutil.copy2(root / name, isolated / name)
+    env = {k: v for k, v in os.environ.items() if k.upper() != 'PYTHONPATH'}
+    res = subprocess.run(
+        [sys.executable, '-I', '-c', f'import sys; sys.path.insert(0, {str(isolated)!r}); import update_worker; assert callable(update_worker.run_update)'],
+        cwd=str(isolated),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_prepare_copies_platform_support_and_releases_lock_if_worker_crashes_on_launch(tmp_path, monkeypatch):
+    import suite_updater
+
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        updater = app['state'].updater
+        updater.controller = dict(kind='supervisor', socket='/tmp/fake.sock', name='suite:suite')
+        archive = tmp_path / 'release.zip'
+        bundle(archive, '99.0.0')
+        meta, checksum = release(archive, '99.0.0')
+
+        async def download(url, dest, limit, expected_size=None):
+            if '/releases/latest' in url:
+                Path(dest).write_text(json.dumps(meta))
+            elif url.endswith('.sha256'):
+                Path(dest).write_text(checksum)
+            else:
+                shutil.copy2(archive, dest)
+
+        updater._download = download
+        seen_jobs = []
+
+        def failing_launch(controller, python, worker, plan_path, job_id, log_path):
+            seen_jobs.append(Path(plan_path).parent)
+            raise RuntimeError('更新工作进程启动后立即退出（退出码 1）')
+
+        monkeypatch.setattr(suite_updater, 'launch_worker', failing_launch)
+        await updater.start()
+        await updater.task
+
+        assert len(seen_jobs) == 1
+        assert (seen_jobs[0] / 'platform_support' / 'fs.py').is_file()
+        assert updater.job_status()['phase'] == 'error'
+        assert updater.busy() is False
+        assert not (updater.root / 'update.lock').exists()
+
+    asyncio.run(scenario())
+
+
+def test_updater_reconciles_stale_dead_worker_at_runtime_and_unblocks_mutations(tmp_path, monkeypatch):
+    import suite_updater
+
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        updater = app['state'].updater
+        updater.controller = dict(kind='supervisor', socket='/tmp/fake.sock', name='suite:suite')
+        updater.root.mkdir(parents=True, exist_ok=True)
+        (updater.root / 'update.lock').write_text('stuckjob123', encoding='utf-8')
+        atomic_json(
+            updater.status_file,
+            dict(
+                job_id='stuckjob123',
+                phase='verifying',
+                message='正在校验更新包及版本',
+                target_version='99.0.0',
+                started_at=time.time() - 60,
+                updated_at=time.time() - 30,
+                worker_pid=os.getpid(),
+            ),
+        )
+        monkeypatch.setattr(suite_updater, 'is_worker_unit_active', lambda _job_id: False)
+        assert updater.busy() is False
+        st = updater.job_status()
+        assert st['phase'] == 'error'
+        assert not (updater.root / 'update.lock').exists()
+
+    asyncio.run(scenario())
+
+

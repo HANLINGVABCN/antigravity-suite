@@ -5,6 +5,7 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 import xmlrpc.client
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -67,7 +68,25 @@ def launch_worker(controller,python,worker,plan,job_id,log):
         subprocess.run(['systemd-run','--quiet','--collect','--unit=antigravity-suite-update-'+job_id,
             '--property=Type=exec','--property=UMask=0077',python,str(worker),str(plan)],
             check=True,capture_output=True,timeout=15)
-    else:
-        with Path(log).open('ab') as output:
-            subprocess.Popen([python,str(worker),str(plan)],stdin=subprocess.DEVNULL,stdout=output,stderr=output,
-                start_new_session=True,close_fds=True)
+        return None
+    with Path(log).open('ab') as output:
+        proc=subprocess.Popen([python,str(worker),str(plan)],stdin=subprocess.DEVNULL,stdout=output,stderr=output,
+            start_new_session=True,close_fds=True)
+    time.sleep(0.25)
+    code=proc.poll()
+    if code is not None and code!=0:
+        raise RuntimeError(f'更新工作进程启动后立即退出（退出码 {code}）')
+    return proc.pid
+
+
+def is_worker_unit_active(job_id):
+    if os.name!='posix' or not job_id or not re.fullmatch(r'[A-Za-z0-9_.-]+',str(job_id)):
+        return False
+    if not (Path('/run/systemd/system').is_dir() and shutil.which('systemctl')):
+        return False
+    try:
+        res=subprocess.run(['systemctl','is-active','antigravity-suite-update-'+str(job_id)+'.service'],
+            capture_output=True,text=True,timeout=5)
+        return res.stdout.strip() in ('active','activating','reloading')
+    except Exception:
+        return False

@@ -17,7 +17,7 @@ import aiohttp
 from config import RESOURCE_DIR, SUITE_DIR, atomic_json
 from platform_support.fs import ensure_private_dir
 from platform_support.win32 import is_pid_running
-from service_control import detect_controller, launch_worker
+from service_control import detect_controller, is_worker_unit_active, launch_worker
 
 
 REPOSITORY='HANLINGVABCN/antigravity-suite'
@@ -174,6 +174,8 @@ def _extract_portable_zip(archive, dest):
 
 
 class SuiteUpdater:
+    STALE_WORKER_GRACE_SECONDS = 15.0
+
     def __init__(self,state):
         self.state=state;self.root=state.data/'updates';self.status_file=self.root/'status.json'
         self.task=None;self.check_lock=asyncio.Lock();self.start_lock=asyncio.Lock();self.release=None
@@ -181,35 +183,9 @@ class SuiteUpdater:
         self._progress_callback=None
         self.controller=detect_controller()
         self.windows_mode=detect_windows_update_mode()
-        old=self.job_status()
+        old=self._read_raw_status()
         if old.get('phase') in BUSY_PHASES:
-            completed_version = False
-            if old.get('target_version'):
-                try:
-                    completed_version = version_tuple(self.current_version()) >= version_tuple(old['target_version'])
-                except ValueError:
-                    completed_version = False
-            if completed_version:
-                atomic_json(
-                    self.status_file,
-                    dict(old, phase='success', message='已自动更新至 v' + self.current_version(), finished_at=time.time()),
-                )
-                (self.root / 'update.lock').unlink(missing_ok=True)
-                old_job_dir = self.root / str(old.get('job_id') or '')
-                if old.get('job_id') and old_job_dir.is_dir():
-                    shutil.rmtree(old_job_dir, ignore_errors=True)
-            else:
-                alive = False
-                if sys.platform == 'win32':
-                    alive = bool(old.get('worker_pid') and is_pid_running(old.get('worker_pid')))
-                else:
-                    try:
-                        command=(Path('/proc')/str(old['worker_pid'])/'cmdline').read_bytes()
-                        alive=old['job_id'].encode() in command
-                    except (OSError,KeyError):alive=False
-                if not alive:
-                    atomic_json(self.status_file,dict(old,phase='error',message='可能是上次更新进程意外退出，请检查服务状态后重试'))
-                    (self.root/'update.lock').unlink(missing_ok=True)
+            self._reconcile_job(old, on_startup=True)
 
     def current_version(self):
         path = RESOURCE_DIR / 'VERSION'
@@ -217,9 +193,72 @@ class SuiteUpdater:
             path = SUITE_DIR / 'VERSION'
         return path.read_text(encoding='utf-8').strip()
 
-    def job_status(self):
+    def _read_raw_status(self):
         try:return json.loads(self.status_file.read_text(encoding='utf-8'))
         except (OSError,ValueError):return dict(phase='idle',message='尚未执行更新')
+
+    def _is_worker_alive(self, status):
+        pid = status.get('worker_pid')
+        job_id = str(status.get('job_id') or '')
+        if pid == os.getpid():
+            if self.controller and self.controller.get('kind') == 'systemd' and job_id:
+                return is_worker_unit_active(job_id)
+            return False
+        if sys.platform == 'win32':
+            return bool(pid and is_pid_running(pid))
+        if pid:
+            try:
+                command = (Path('/proc') / str(pid) / 'cmdline').read_bytes()
+                if job_id and job_id.encode() in command:
+                    return True
+            except OSError:
+                pass
+        if self.controller and self.controller.get('kind') == 'systemd' and job_id:
+            return is_worker_unit_active(job_id)
+        return False
+
+    def _reconcile_job(self, status, *, on_startup=False):
+        if status.get('phase') not in BUSY_PHASES:
+            return status
+        if not on_startup and self.task is not None and not self.task.done():
+            return status
+        completed_version = False
+        if status.get('target_version'):
+            try:
+                completed_version = version_tuple(self.current_version()) >= version_tuple(status['target_version'])
+            except ValueError:
+                completed_version = False
+        if completed_version:
+            updated = dict(status, phase='success', message='已自动更新至 v' + self.current_version(), finished_at=time.time())
+            atomic_json(self.status_file, updated)
+            (self.root / 'update.lock').unlink(missing_ok=True)
+            old_job_dir = self.root / str(status.get('job_id') or '')
+            if status.get('job_id') and old_job_dir.is_dir():
+                shutil.rmtree(old_job_dir, ignore_errors=True)
+            return updated
+        if not on_startup:
+            updated_at = status.get('updated_at')
+            if not isinstance(updated_at, (int, float)) or (time.time() - float(updated_at)) < self.STALE_WORKER_GRACE_SECONDS:
+                return status
+            if not status.get('worker_pid'):
+                return status
+        if not self._is_worker_alive(status):
+            msg = (
+                '可能是上次更新进程意外退出，请检查服务状态后重试'
+                if on_startup
+                else '更新进程已意外退出，已自动解除锁定，请查看更新日志后重试'
+            )
+            updated = dict(status, phase='error', message=msg, finished_at=time.time())
+            atomic_json(self.status_file, updated)
+            (self.root / 'update.lock').unlink(missing_ok=True)
+            return updated
+        return status
+
+    def job_status(self):
+        status = self._read_raw_status()
+        if status.get('phase') in BUSY_PHASES:
+            return self._reconcile_job(status, on_startup=False)
+        return status
 
     def busy(self):return self.job_status().get('phase') in BUSY_PHASES
 
@@ -281,7 +320,19 @@ class SuiteUpdater:
         except Exception:
             if sys.platform != 'win32' or not self.state.is_local_mode():
                 raise
-        # On Windows local mode, fall back to the active profile's bound proxy if direct GitHub failed.
+        # On Windows local mode, try system proxy (WinINET / env), then active profile's bound proxy.
+        from outbound_proxy import OutboundProxy, resolve_local_system_proxy
+        sys_proxy = await asyncio.to_thread(resolve_local_system_proxy, self.state)
+        if sys_proxy:
+            try:
+                if sys_proxy.startswith('http://'):
+                    await self._download_once(url,dest,limit,expected_size=expected_size,proxy_url=sys_proxy,trust_env=False)
+                else:
+                    async with OutboundProxy(sys_proxy, data_dir=getattr(self.state, 'data', None), config=getattr(self.state, 'cfg', None)) as bridge:
+                        await self._download_once(url,dest,limit,expected_size=expected_size,proxy_url=bridge.url,trust_env=False)
+                return
+            except Exception:
+                pass
         active = self.state.profiles.get_profile(self.state.active) if getattr(self.state, 'active', None) else None
         if active and active.get('proxy_id'):
             upstream = self.state.proxy_target(active) if hasattr(self.state, 'proxy_target') else self.state.proxy_url(active)
@@ -289,7 +340,6 @@ class SuiteUpdater:
             upstream = None
         if not upstream:
             raise ValueError('连接 GitHub 失败，请检查网络或代理设置后重试')
-        from outbound_proxy import OutboundProxy
         async with OutboundProxy(upstream, data_dir=getattr(self.state, 'data', None), config=getattr(self.state, 'cfg', None)) as bridge:
             await self._download_once(url,dest,limit,expected_size=expected_size,proxy_url=bridge.url,trust_env=False)
 
@@ -518,8 +568,18 @@ class SuiteUpdater:
             plan['files']=await asyncio.to_thread(extract_release,job/'source.zip',Path(plan['source']),plan['version'])
             for filename in ('update_worker.py','service_control.py'):
                 shutil.copy2(SUITE_DIR/filename,job/filename)
+            platform_src = SUITE_DIR / 'platform_support'
+            if platform_src.is_dir():
+                platform_dst = job / 'platform_support'
+                if platform_dst.exists():
+                    shutil.rmtree(platform_dst, ignore_errors=True)
+                shutil.copytree(platform_src, platform_dst, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
             atomic_json(job/'plan.json',plan)
-            await asyncio.to_thread(launch_worker,self.controller,sys.executable,job/'update_worker.py',job/'plan.json',plan['job_id'],job/'worker.log')
+            worker_pid = await asyncio.to_thread(launch_worker,self.controller,sys.executable,job/'update_worker.py',job/'plan.json',plan['job_id'],job/'worker.log')
+            if isinstance(worker_pid, int) and worker_pid > 0:
+                current = self._read_raw_status()
+                if current.get('job_id') == plan['job_id'] and current.get('phase') == 'verifying' and current.get('worker_pid') == os.getpid():
+                    atomic_json(self.status_file, dict(current, worker_pid=worker_pid, updated_at=time.time()))
         except Exception:
             progress(plan,'error','可能是网络连接、下载校验、源码格式或更新进程启动失败；原服务未被修改')
             if lock.is_file() and lock.read_text(encoding='utf-8').strip()==plan['job_id']:lock.unlink()

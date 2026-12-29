@@ -653,46 +653,80 @@ class ProxyManager:
         except Exception as e:
             return {"ok": False, "error": str(e), "latency_ms": 0}
 
+    async def _probe_ip_via_http_proxy_async(self, bridge_url, start_t):
+        probe_urls = (
+            "https://api.ipify.org?format=json",
+            "https://api4.ipify.org?format=json",
+            "https://api.ip.sb/jsonip",
+        )
+        try:
+            import aiohttp
+        except ImportError:
+            aiohttp = None
+        if aiohttp is not None:
+            last_err = "连接超时或无响应"
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=12, sock_connect=10), trust_env=False
+            ) as client:
+                for endpoint in probe_urls:
+                    try:
+                        async with client.get(endpoint, proxy=bridge_url) as response:
+                            if response.status != 200:
+                                last_err = f"HTTP {response.status}"
+                                continue
+                            data = await response.json(content_type=None)
+                            ip = data.get("ip") if isinstance(data, dict) else None
+                            if ip:
+                                return {
+                                    "ok": True,
+                                    "ip": str(ip),
+                                    "latency_ms": int((time.time() - start_t) * 1000),
+                                }
+                            last_err = "出口 IP 响应无效"
+                    except Exception as exc:
+                        last_err = str(exc) or type(exc).__name__
+                        continue
+            return {
+                "ok": False,
+                "error": last_err,
+                "latency_ms": int((time.time() - start_t) * 1000),
+            }
+        # Fallback to curl against local unauthenticated loopback bridge
+        run_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
+        if os.name == 'nt' and hasattr(subprocess, 'CREATE_NO_WINDOW'):
+            run_kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+        last_err = "连接超时或无响应"
+        for endpoint in probe_urls:
+            try:
+                res = subprocess.run(
+                    ["curl", "-fsS", "-m", "10", "--noproxy", "", "--proxy", bridge_url, endpoint],
+                    **run_kwargs,
+                )
+                if res.returncode == 0 and res.stdout:
+                    data = json.loads(res.stdout)
+                    ip = data.get("ip") if isinstance(data, dict) else None
+                    if ip:
+                        return {"ok": True, "ip": str(ip), "latency_ms": int((time.time() - start_t) * 1000)}
+                last_err = res.stderr.strip() or last_err
+            except Exception as exc:
+                last_err = str(exc) or last_err
+        return {"ok": False, "error": last_err, "latency_ms": int((time.time() - start_t) * 1000)}
+
+    def test_proxy_via_url(self, bridge_url):
+        import asyncio
+        start_t = time.time()
+        try:
+            return asyncio.run(self._probe_ip_via_http_proxy_async(bridge_url, start_t))
+        except Exception as e:
+            return {"ok": False, "error": str(e), "latency_ms": int((time.time() - start_t) * 1000)}
+
     def _test_proxy_via_bridge(self, target, start_t, *, config=None):
         import asyncio
         from outbound_proxy import OutboundProxy
 
         async def probe():
             async with OutboundProxy(target, data_dir=self.data_dir, config=config) as bridge:
-                try:
-                    import aiohttp
-                except ImportError:
-                    aiohttp = None
-                if aiohttp is not None:
-                    async with aiohttp.ClientSession(
-                        timeout=aiohttp.ClientTimeout(total=10), trust_env=False
-                    ) as client:
-                        async with client.get("https://api.ipify.org?format=json", proxy=bridge.url) as response:
-                            if response.status != 200:
-                                return {
-                                    "ok": False,
-                                    "error": f"HTTP {response.status}",
-                                    "latency_ms": int((time.time() - start_t) * 1000),
-                                }
-                            data = await response.json()
-                            return {
-                                "ok": True,
-                                "ip": data.get("ip", "未知IP"),
-                                "latency_ms": int((time.time() - start_t) * 1000),
-                            }
-                # Fallback to curl against local unauthenticated loopback bridge
-                run_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
-                if os.name == 'nt' and hasattr(subprocess, 'CREATE_NO_WINDOW'):
-                    run_kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
-                res = subprocess.run(
-                    ["curl", "-fsS", "-m", "9", "--noproxy", "", "--proxy", bridge.url, "https://api.ipify.org?format=json"],
-                    **run_kwargs,
-                )
-                latency = int((time.time() - start_t) * 1000)
-                if res.returncode == 0 and res.stdout:
-                    data = json.loads(res.stdout)
-                    return {"ok": True, "ip": data.get("ip", "未知IP"), "latency_ms": latency}
-                return {"ok": False, "error": res.stderr.strip() or "连接超时或无响应", "latency_ms": latency}
+                return await self._probe_ip_via_http_proxy_async(bridge.url, start_t)
 
         try:
             return asyncio.run(probe())

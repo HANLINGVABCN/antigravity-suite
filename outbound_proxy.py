@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import hashlib
+import socket
 import ssl
+import sys
 from typing import Any, Dict, Optional
+import urllib.request
 from urllib.parse import unquote, urlsplit
 
 try:
@@ -267,3 +271,135 @@ def create_proxy_bridge(target: Any, data_dir: Any = None, port: int = 0, config
     bridge = OutboundProxy(target, data_dir=data_dir, config=config)
     bridge.port = int(port or 0)
     return bridge
+
+
+def _normalize_system_proxy_url(raw: Any) -> Optional[str]:
+    text = str(raw or '').strip()
+    if not text:
+        return None
+    if '://' not in text:
+        text = 'http://' + text
+    parsed = urlsplit(text)
+    scheme = parsed.scheme.lower()
+    if scheme == 'socks':
+        scheme = 'socks5h'
+        text = 'socks5h://' + text.split('://', 1)[1]
+        parsed = urlsplit(text)
+    if scheme not in ('http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h'):
+        return None
+    if not parsed.hostname or not parsed.port:
+        return None
+    return text
+
+
+def _loopback_port_listening(host: str, port: int, timeout: float = 0.35) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _suite_own_proxy_ports(state: Any) -> set:
+    ports = set()
+    if state is None:
+        return ports
+    cfg = getattr(state, 'cfg', None)
+    if isinstance(cfg, dict):
+        sp = cfg.get('shared_proxy_port')
+        if isinstance(sp, int) and sp > 0:
+            ports.add(sp)
+    eng_url = getattr(state, 'engine_proxy_url', None)
+    if isinstance(eng_url, str) and eng_url:
+        try:
+            p = urlsplit(eng_url).port
+            if p:
+                ports.add(int(p))
+        except ValueError:
+            pass
+    bridge = getattr(state, 'outbound_bridge', None)
+    bport = getattr(bridge, 'port', None)
+    if isinstance(bport, int) and bport > 0:
+        ports.add(bport)
+    return ports
+
+
+def resolve_local_system_proxy(state: Any = None, probe_timeout: float = 0.35) -> Optional[str]:
+    """Return reachable Windows local system proxy (WinINET / env) for unbound requests only."""
+    if sys.platform != 'win32':
+        return None
+    if state is not None and callable(getattr(state, 'is_local_mode', None)) and not state.is_local_mode():
+        return None
+
+    own_ports = _suite_own_proxy_ports(state)
+    sources = []
+    if hasattr(urllib.request, 'getproxies_registry'):
+        try:
+            sources.append(urllib.request.getproxies_registry() or {})
+        except Exception:
+            pass
+    try:
+        sources.append(urllib.request.getproxies_environment() or {})
+    except Exception:
+        pass
+
+    seen = set()
+    for mapping in sources:
+        if not isinstance(mapping, dict):
+            continue
+        for key in ('https', 'http', 'all'):
+            candidate = _normalize_system_proxy_url(mapping.get(key))
+            if not candidate or candidate in seen:
+                continue
+            seen.add(candidate)
+            parsed = urlsplit(candidate)
+            host = (parsed.hostname or '').lower()
+            port = int(parsed.port or 0)
+            if host in ('127.0.0.1', 'localhost', '::1'):
+                if port in own_ports:
+                    continue
+                if probe_timeout and probe_timeout > 0 and not _loopback_port_listening(host, port, probe_timeout):
+                    continue
+            return candidate
+    return None
+
+
+@asynccontextmanager
+async def open_request_proxy(state: Any, proxy_target: Any, *, allow_system_proxy: bool = False):
+    """Yield (proxy_url, kind) reusing active bridge when possible; never falls back for bound profiles."""
+    if proxy_target:
+        sig = proxy_target.get('signature') if isinstance(proxy_target, dict) else ''
+        existing = getattr(state, 'outbound_bridge', None) if state is not None else None
+        existing_url = getattr(state, 'engine_proxy_url', None) if state is not None else None
+        if (
+            sig
+            and existing is not None
+            and existing_url
+            and getattr(existing, 'signature', '') == sig
+            and existing.is_alive()
+        ):
+            yield existing_url, 'bound'
+            return
+        async with OutboundProxy(
+            proxy_target,
+            data_dir=getattr(state, 'data', None),
+            config=getattr(state, 'cfg', None),
+        ) as bridge:
+            yield bridge.url, 'bound'
+            return
+
+    if allow_system_proxy:
+        sys_proxy = await asyncio.to_thread(resolve_local_system_proxy, state)
+        if sys_proxy:
+            if sys_proxy.startswith('http://'):
+                yield sys_proxy, 'system'
+                return
+            async with OutboundProxy(
+                sys_proxy,
+                data_dir=getattr(state, 'data', None),
+                config=getattr(state, 'cfg', None),
+            ) as bridge:
+                yield bridge.url, 'system'
+                return
+
+    yield None, 'direct'

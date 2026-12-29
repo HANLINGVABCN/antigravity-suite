@@ -414,3 +414,142 @@ def test_warmup_verifies_real_cycle_lock_and_falls_back_or_reports_failure(tmp_p
 
     asyncio.run(scenario())
 
+
+def test_resolve_local_system_proxy_reads_wininet_and_excludes_suite_own_port(monkeypatch):
+    import outbound_proxy
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(outbound_proxy.sys, 'platform', 'win32')
+    monkeypatch.setattr(outbound_proxy, '_loopback_port_listening', lambda host, port, timeout=0.35: port == 7890)
+    monkeypatch.setattr(
+        outbound_proxy.urllib.request,
+        'getproxies_registry',
+        lambda: {'https': 'http://127.0.0.1:7890', 'http': 'http://127.0.0.1:7890'},
+        raising=False,
+    )
+    monkeypatch.setattr(outbound_proxy.urllib.request, 'getproxies_environment', lambda: {'https': 'http://127.0.0.1:51405'})
+
+    local_state = SimpleNamespace(
+        is_local_mode=lambda: True,
+        cfg={'shared_proxy_port': 51405},
+        engine_proxy_url='http://127.0.0.1:51405',
+        outbound_bridge=SimpleNamespace(port=51405),
+    )
+    assert outbound_proxy.resolve_local_system_proxy(local_state) == 'http://127.0.0.1:7890'
+
+    # Remote / non-local mode must never pick up Windows registry system proxy.
+    remote_state = SimpleNamespace(is_local_mode=lambda: False, cfg={})
+    assert outbound_proxy.resolve_local_system_proxy(remote_state) is None
+
+    # When WinINET points only to Suite's own port or a dead loopback port, return None cleanly.
+    monkeypatch.setattr(
+        outbound_proxy.urllib.request,
+        'getproxies_registry',
+        lambda: {'https': 'http://127.0.0.1:51405'},
+        raising=False,
+    )
+    assert outbound_proxy.resolve_local_system_proxy(local_state) is None
+
+
+def test_quota_and_warmup_reuse_active_bound_bridge_without_spawning_extra_bridges_or_test_proxy(tmp_path, monkeypatch):
+    import outbound_proxy
+    from types import SimpleNamespace
+
+    future_iso = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=4, minutes=59)).isoformat().replace('+00:00', 'Z')
+    seen_bridge_urls = []
+    locked = [False]
+
+    async def fake_post_json(client, bridge_url, endpoints, access_token, user_agent, body):
+        seen_bridge_urls.append(bridge_url)
+        if 'loadCodeAssist' in endpoints[0]:
+            return 200, {'cloudaicompanionProject': 'demo-proj', 'paidTier': {'id': 'g1-pro-tier'}}, endpoints[0]
+        if 'retrieveUserQuotaSummary' in endpoints[0]:
+            bucket = (
+                {'bucketId': 'gemini-5h', 'window': '5h', 'remainingFraction': 0.998, 'resetTime': future_iso}
+                if locked[0]
+                else {'bucketId': 'gemini-5h', 'window': '5h', 'remainingFraction': 1.0, 'resetTime': ''}
+            )
+            return 200, {'groups': [{'displayName': 'Gemini Models', 'buckets': [bucket]}]}, endpoints[0]
+        if 'fetchAvailableModels' in endpoints[0]:
+            return 200, {
+                'agentModelSorts': [{'groups': [{'modelIds': ['gemini-4-carbon-low']}]}],
+                'models': {
+                    'gemini-4-carbon-low': {'model': 'gemini-4-carbon-low', 'recommended': True, 'quotaInfo': {'remainingFraction': 0.998 if locked[0] else 1.0, 'resetTime': future_iso if locked[0] else ''}},
+                },
+            }, endpoints[0]
+        return 404, 'not found', endpoints[0]
+
+    async def fake_send_warmup(client, bridge_url, access_token, user_agent, project_id, model_id, email):
+        seen_bridge_urls.append(bridge_url)
+        locked[0] = True
+        return {'model': model_id, 'ok': True, 'status': 200, 'message': 'ok', 'duration_ms': 15}
+
+    monkeypatch.setattr(quota_service, '_WARMUP_VERIFY_DELAY', 0)
+    monkeypatch.setattr(quota_service, '_post_json_endpoints', fake_post_json)
+    monkeypatch.setattr(quota_service, '_send_single_warmup', fake_send_warmup)
+
+    async def scenario():
+        app = create_app(config(tmp_path), supervisor=FakeSupervisor())
+        st = app['state']
+        node = st.proxies.add_proxy('BoundNode', 'socks5', '127.0.0.1', 1080)
+        prof = st.profiles.create_profile('BoundAccount', node['id'], 'user@gmail.com')
+        target = st.proxy_target(prof)
+        future_exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)).isoformat().replace('+00:00', 'Z')
+        atomic_json(
+            st.profiles.profile_dir(prof['id']) / 'store/jetski-standalone-oauth-token',
+            {'token': {'access_token': 'dummy-at', 'refresh_token': 'dummy-rt', 'expiry': future_exp}, 'id_token_email': 'user@gmail.com'},
+        )
+        # Simulate an active alive bridge matching this profile's proxy signature.
+        st.outbound_bridge = SimpleNamespace(signature=target['signature'], port=51405, is_alive=lambda: True)
+        st.engine_proxy_url = 'http://127.0.0.1:51405'
+        st.proxies.test_proxy = lambda *_a, **_kw: pytest.fail('quota/warmup must not spawn redundant test_proxy')
+        monkeypatch.setattr(outbound_proxy, 'OutboundProxy', lambda *_a, **_kw: pytest.fail('must reuse active bridge'))
+
+        q = await quota_service.fetch_profile_quota(st, prof['id'])
+        assert q['status'] == 'ready'
+        w = await quota_service.warmup_profile_quota(st, prof['id'], group='gemini', force=True)
+        assert w['last_warmup']['ok'] is True
+        assert seen_bridge_urls and all(u == 'http://127.0.0.1:51405' for u in seen_bridge_urls)
+
+    asyncio.run(scenario())
+
+
+def test_diagnostics_inactive_windows_oauth_uses_system_proxy_and_surfaces_network_error(tmp_path, monkeypatch):
+    import diagnostics
+    import outbound_proxy
+
+    monkeypatch.setattr(outbound_proxy, 'resolve_local_system_proxy', lambda state: 'http://127.0.0.1:7890')
+    seen_proxies = []
+
+    class FailingSession:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        def post(self, url, **kwargs):
+            seen_proxies.append(kwargs.get('proxy'))
+            raise asyncio.TimeoutError('timed out')
+
+    monkeypatch.setattr(diagnostics.aiohttp, 'ClientSession', FailingSession)
+    monkeypatch.setattr(diagnostics, 'resolve_registration', lambda _cfg: ('cid', 'csec'))
+
+    async def scenario():
+        cfg = config(tmp_path)
+        cfg['local_mode'] = True
+        app = create_app(cfg, supervisor=FakeSupervisor())
+        st = app['state']
+        prof = st.profiles.create_profile('LocalUnbound', '', 'user@gmail.com')
+        atomic_json(
+            st.profiles.profile_dir(prof['id']) / 'store/jetski-standalone-oauth-token',
+            {'token': {'access_token': 'old-at', 'refresh_token': 'dummy-rt', 'expiry': '2020-01-01T00:00:00Z'}},
+        )
+        res = await diagnostics._probe_inactive_windows_oauth(st, prof['id'], None, lambda _p: None)
+        assert seen_proxies == ['http://127.0.0.1:7890']
+        assert res['authorized'] is False
+        assert res['error_kind'] == 'network_error'
+        assert 'timed out' in res['reason']
+
+    asyncio.run(scenario())
+
