@@ -18,7 +18,15 @@ from types import SimpleNamespace
 import pytest
 
 from config import atomic_json
-from outbound_proxy import OutboundProxy
+from outbound_proxy import (
+    OutboundProxy,
+    ProxyPortBindError,
+    STABLE_PROXY_PORT_MAX,
+    STABLE_PROXY_PORT_MIN,
+    allocate_loopback_port,
+    is_port_bind_oserror,
+    is_singbox_port_bind_error,
+)
 from profile_manager import ProfileManager
 from proxy_manager import MAX_CHAIN_DEPTH, ProxyManager
 from proxy_protocols import (
@@ -612,3 +620,275 @@ process.stdout.write(JSON.stringify({parsed, reparsed, vmessName: vmessParsed.na
     assert data['parsed'] == data['reparsed']
     assert data['vmessName'] == 'NewVM'
     assert data['badSsErr'] != ''
+
+
+def _make_port_rejecting_singbox(tmp_path: Path, blocked_ports, *, version: str = '1.12.4', count_file: Path = None) -> Path:
+    """Create a fake sing-box binary that simulates Windows WSAEACCES on specific ports."""
+    script = tmp_path / 'fake-sing-box-port.py'
+    script.write_text(
+        'import json, os, signal, socket, sys\n'
+        f'VERSION = {version!r}\n'
+        f'BLOCKED = set({list(blocked_ports)!r})\n'
+        f'COUNT_FILE = {str(count_file) if count_file else ""!r}\n'
+        'if len(sys.argv) >= 2 and sys.argv[1] == "version":\n'
+        '    print(f"sing-box version {VERSION}")\n'
+        '    sys.exit(0)\n'
+        'if len(sys.argv) >= 4 and sys.argv[1] == "run" and sys.argv[2] == "-c":\n'
+        '    if COUNT_FILE:\n'
+        '        with open(COUNT_FILE, "a", encoding="utf-8") as cf:\n'
+        '            cf.write("1\\n")\n'
+        '    with open(sys.argv[3], "r", encoding="utf-8") as f:\n'
+        '        cfg = json.load(f)\n'
+        '    port = int(cfg["inbounds"][0]["listen_port"])\n'
+        '    if port in BLOCKED:\n'
+        '        sys.stderr.write(\n'
+        '            f"\\x1b[31mFATAL\\x1b[0m[0000] start service: start inbound: start inbound/mixed[mixed-in]: "\n'
+        '            f"listen tcp 127.0.0.1:{port}: bind: An attempt was made to access a socket in a way "\n'
+        '            "forbidden by its access permissions.\\n"\n'
+        '        )\n'
+        '        sys.stderr.flush()\n'
+        '        sys.exit(1)\n'
+        '    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
+        '    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n'
+        '    srv.bind(("127.0.0.1", port))\n'
+        '    srv.listen(8)\n'
+        '    srv.settimeout(0.2)\n'
+        '    running = True\n'
+        '    def stop(*_a):\n'
+        '        global running\n'
+        '        running = False\n'
+        '    signal.signal(signal.SIGTERM, stop)\n'
+        '    signal.signal(signal.SIGINT, stop)\n'
+        '    try:\n'
+        '        while running:\n'
+        '            try:\n'
+        '                conn, _ = srv.accept()\n'
+        '                conn.close()\n'
+        '            except socket.timeout:\n'
+        '                pass\n'
+        '    finally:\n'
+        '        srv.close()\n'
+        '    sys.exit(0)\n'
+        'sys.exit(1)\n',
+        encoding='utf-8',
+    )
+    if os.name == 'nt':
+        wrapper = tmp_path / 'sing-box-port.cmd'
+        wrapper.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding='utf-8')
+        return wrapper
+    wrapper = tmp_path / 'sing-box-port'
+    wrapper.write_text(f'#!{sys.executable}\nimport runpy\nrunpy.run_path({str(script)!r}, run_name="__main__")\n', encoding='utf-8')
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def test_singbox_port_bind_error_detection_and_stable_port_allocation():
+    assert is_singbox_port_bind_error(
+        'FATAL[0000] start service: start inbound: start inbound/mixed[mixed-in]: '
+        'listen tcp 127.0.0.1:51405: bind: An attempt was made to access a socket in a way forbidden by its access permissions.'
+    )
+    assert is_singbox_port_bind_error('listen tcp 127.0.0.1:51405: bind: address already in use')
+    assert is_singbox_port_bind_error('listen tcp 127.0.0.1:51405: bind: Only one usage of each socket address')
+    assert is_singbox_port_bind_error('以一种访问权限不允许的方式做了一个访问套接字的尝试')
+    assert not is_singbox_port_bind_error('fatal: bad credential ***')
+    assert not is_singbox_port_bind_error('dial tcp 20.46.177.232:443: connect: connection refused')
+    assert not is_singbox_port_bind_error('')
+
+    assert is_port_bind_oserror(PermissionError('WinError 10013'))
+    assert is_port_bind_oserror(ProxyPortBindError('blocked', port=51405))
+    assert not is_port_bind_oserror(ValueError('invalid config'))
+
+    port = allocate_loopback_port(prefer_stable=True, exclude_ports=(18888,))
+    assert STABLE_PROXY_PORT_MIN <= port <= STABLE_PROXY_PORT_MAX
+    assert port != 18888
+
+
+def test_singbox_bridge_port_fallback_and_non_bind_fast_fail(tmp_path):
+    count_file = tmp_path / 'runs.txt'
+    fake_bin = _make_port_rejecting_singbox(tmp_path, [51405], count_file=count_file)
+
+    mgr = ProxyManager(tmp_path)
+    ss_node = mgr.add_proxy(
+        'SS2022',
+        'shadowsocks',
+        'ss.example.com',
+        32802,
+        password='c2VjcmV0a2V5MTIzNDU2Nw==',
+        config={'method': '2022-blake3-aes-128-gcm'},
+    )
+    target = mgr.resolve_target(ss_node['id'])
+
+    async def scenario():
+        # Strict mode (allow_port_fallback=False): raises ProxyPortBindError and strips ANSI escapes
+        with pytest.raises(ProxyPortBindError) as exc:
+            async with SingBoxBridge(
+                target,
+                data_dir=tmp_path,
+                port=51405,
+                config={'sing_box_bin': str(fake_bin)},
+                allow_port_fallback=False,
+            ):
+                pass
+        assert exc.value.port == 51405
+        assert '\x1b[' not in str(exc.value)
+        assert len(count_file.read_text(encoding='utf-8').splitlines()) == 1
+
+        # Fallback mode (allow_port_fallback=True, prefer_stable_port=True): switches to a free port in 22000-31999
+        count_file.unlink()
+        async with SingBoxBridge(
+            target,
+            data_dir=tmp_path,
+            port=51405,
+            config={'sing_box_bin': str(fake_bin)},
+            allow_port_fallback=True,
+            prefer_stable_port=True,
+        ) as bridge:
+            assert bridge.is_alive() is True
+            assert bridge.port != 51405
+            assert STABLE_PROXY_PORT_MIN <= bridge.port <= STABLE_PROXY_PORT_MAX
+            assert bridge.url == f'http://127.0.0.1:{bridge.port}'
+        assert len(count_file.read_text(encoding='utf-8').splitlines()) == 2
+
+        # Non-bind failure must fail immediately on first attempt without retrying fallback ports
+        fail_dir = tmp_path / 'nonbind'
+        fail_dir.mkdir()
+        fail_bin = _make_fake_singbox(fail_dir, version='1.12.4', fail_on_run=True)
+        with pytest.raises(ValueError) as nonbind_exc:
+            async with SingBoxBridge(
+                target,
+                data_dir=None,
+                port=0,
+                config={'sing_box_bin': str(fail_bin)},
+                allow_port_fallback=True,
+                prefer_stable_port=True,
+            ):
+                pass
+        assert not isinstance(nonbind_exc.value, ProxyPortBindError)
+
+    asyncio.run(scenario())
+
+
+def test_prepare_engine_proxy_auto_fallback_and_startup_resilience(tmp_path):
+    import socket
+    from server import SuiteState
+
+    fake_bin = _make_port_rejecting_singbox(tmp_path, [51405])
+    pm = ProxyManager(tmp_path)
+    ss_node = pm.add_proxy(
+        'SS2022',
+        'shadowsocks',
+        'ss.example.com',
+        32802,
+        password='c2VjcmV0a2V5MTIzNDU2Nw==',
+        config={'method': '2022-blake3-aes-128-gcm'},
+    )
+    basic_node = pm.add_proxy('BasicHTTP', 'http', '127.0.0.1', 31399)
+
+    persisted = []
+    state = SuiteState.__new__(SuiteState)
+    state.data = tmp_path
+    state.cfg = {'shared_proxy_port': 51405, 'listen_port': 18888, 'sing_box_bin': str(fake_bin)}
+    state.profiles = SimpleNamespace(cli_proxy=None)
+    state.proxies = pm
+    state.outbound_bridge = None
+    state.engine_proxy_url = None
+    state.session_ops = SimpleNamespace(runtime=lambda: None)
+    state.persist = lambda: persisted.append(dict(state.cfg))
+
+    async def scenario():
+        # 1. sing-box bound to blocked 51405 auto-migrates to stable port and persists shared_proxy_port
+        url_sb = await state.prepare_engine_proxy({'id': 'p1', 'proxy_id': ss_node['id']})
+        try:
+            new_port = state.cfg['shared_proxy_port']
+            assert new_port != 51405
+            assert STABLE_PROXY_PORT_MIN <= new_port <= STABLE_PROXY_PORT_MAX
+            assert url_sb == f'http://127.0.0.1:{new_port}'
+            assert persisted and persisted[-1]['shared_proxy_port'] == new_port
+        finally:
+            if state.outbound_bridge:
+                await state.outbound_bridge.close()
+                state.outbound_bridge = None
+                state.engine_proxy_url = None
+
+        # 2. Pure-Python basic OutboundProxy also falls back cleanly when shared_proxy_port is occupied
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(('127.0.0.1', 0))
+        blocker.listen(1)
+        occupied_port = blocker.getsockname()[1]
+        try:
+            state.cfg['shared_proxy_port'] = occupied_port
+            persisted.clear()
+            url_basic = await state.prepare_engine_proxy({'id': 'p2', 'proxy_id': basic_node['id']})
+            migrated_port = state.cfg['shared_proxy_port']
+            assert migrated_port != occupied_port
+            assert STABLE_PROXY_PORT_MIN <= migrated_port <= STABLE_PROXY_PORT_MAX
+            assert url_basic == f'http://127.0.0.1:{migrated_port}'
+            assert persisted and persisted[-1]['shared_proxy_port'] == migrated_port
+        finally:
+            blocker.close()
+            if state.outbound_bridge:
+                await state.outbound_bridge.close()
+                state.outbound_bridge = None
+                state.engine_proxy_url = None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(aiohttp is None, reason='Requires aiohttp for startup resilience test')
+def test_resources_startup_survives_unrecoverable_proxy_bridge_error(tmp_path):
+    from server import create_app
+    from test_suite import FakeSupervisor, config, start
+
+    async def scenario():
+        cfg = config(tmp_path)
+        cfg['shared_proxy_port'] = 51405
+        supervisor = FakeSupervisor()
+        app = create_app(cfg, supervisor=supervisor)
+        state = app['state']
+        state.discovery_enabled = True
+
+        # Add an active profile bound to a sing-box protocol while forcing sing-box lookup to fail
+        ss_node = state.proxies.add_proxy(
+            'SS2022',
+            'shadowsocks',
+            'ss.example.com',
+            32802,
+            password='c2VjcmV0a2V5MTIzNDU2Nw==',
+            config={'method': '2022-blake3-aes-128-gcm'},
+        )
+        prof = state.profiles.create_profile('测试账号', ss_node['id'])
+        state.active = prof['id']
+        state.cfg['engine_stopped'] = True
+        state.persist()
+        state.singbox_manager().find_binary = lambda: (None, 'missing')
+
+        async def _noop(*_a, **_kw):
+            return None
+
+        state.refresh_existing = _noop
+        state.session_ops.protect_existing = _noop
+        state.initialize_account_layout = _noop
+
+        # Patch prepare_engine_proxy to simulate missing sing-box binary
+        orig_prepare = state.prepare_engine_proxy
+
+        async def failing_prepare(profile):
+            state.cfg['sing_box_bin'] = str(tmp_path / 'nonexistent-sing-box')
+            from singbox_runtime import SingBoxManager
+            orig_find = SingBoxManager.find_binary
+            SingBoxManager.find_binary = lambda self: (None, 'missing')
+            try:
+                return await orig_prepare(profile)
+            finally:
+                SingBoxManager.find_binary = orig_find
+
+        state.prepare_engine_proxy = failing_prepare
+
+        runner, port = await start(app)
+        try:
+            assert port > 0
+            assert 'sing-box' in state.last_error
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())

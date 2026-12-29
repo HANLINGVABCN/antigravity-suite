@@ -5,12 +5,12 @@ import asyncio
 import atexit
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
 import secrets
 import shutil
-import socket
 import subprocess
 import sys
 import tarfile
@@ -18,10 +18,15 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
 from config import DATA_DIR, RESOURCE_DIR, SUITE_DIR
+from outbound_proxy import (
+    ProxyPortBindError,
+    allocate_loopback_port,
+    is_singbox_port_bind_error,
+)
 from platform_support.fs import (
     atomic_replace,
     atomic_write_bytes,
@@ -47,6 +52,7 @@ TRUSTED_GITHUB_HOSTS = frozenset({
 MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
 MAX_BINARY_BYTES = 160 * 1024 * 1024
 _VERSION_RE = re.compile(r'sing-box\s+version\s+([0-9]+\.[0-9]+\.[0-9]+[^\s]*)', re.I)
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 
 _ACTIVE_BRIDGES: List['SingBoxBridge'] = []
 
@@ -137,10 +143,12 @@ def _probe_binary_version(binary_path: Path) -> str:
     return ''
 
 
-def _allocate_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(('127.0.0.1', 0))
-        return int(sock.getsockname()[1])
+def _allocate_loopback_port(
+    *,
+    prefer_stable: bool = False,
+    exclude_ports: Iterable[int] = (),
+) -> int:
+    return allocate_loopback_port(prefer_stable=prefer_stable, exclude_ports=exclude_ports)
 
 
 def _parse_checksums(text: str, filename: str) -> Optional[str]:
@@ -437,6 +445,9 @@ class SingBoxBridge:
         port: int = 0,
         config: Optional[Dict[str, Any]] = None,
         manager: Optional[SingBoxManager] = None,
+        allow_port_fallback: bool = False,
+        prefer_stable_port: bool = False,
+        exclude_ports: Sequence[int] = (),
     ):
         if isinstance(chain_or_target, dict) and 'chain' in chain_or_target:
             self.chain: List[Dict[str, Any]] = list(chain_or_target['chain'])
@@ -454,6 +465,9 @@ class SingBoxBridge:
         self.manager = manager or SingBoxManager(self.data_dir or DATA_DIR, self.config)
         self.upstream: str = 'singbox://' + self.signature
         self.port: int = int(port or 0)
+        self.allow_port_fallback: bool = bool(allow_port_fallback)
+        self.prefer_stable_port: bool = bool(prefer_stable_port)
+        self.exclude_ports: Tuple[int, ...] = tuple(int(p) for p in exclude_ports if p)
         self.url: Optional[str] = None
         self.server = None
         self.process: Optional[subprocess.Popen] = None
@@ -474,19 +488,34 @@ class SingBoxBridge:
         version_str = self.manager.get_version(binary_path)
         version_tuple = parse_version_tuple(version_str) if version_str else None
 
-        if self.data_dir is not None:
-            run_dir = self.data_dir / 'sing-box-run'
-            ensure_private_dir(run_dir, mode=0o700)
-        else:
-            self._temp_dir = tempfile.TemporaryDirectory(prefix='agy-singbox-')
-            run_dir = Path(self._temp_dir.name)
-
         requested_port = int(self.port or 0)
-        attempts = 1 if requested_port > 0 else 3
+        excluded: Set[int] = set(self.exclude_ports)
+        if requested_port > 0 and requested_port in excluded:
+            if self.allow_port_fallback:
+                logging.warning('sing-box 预设端口 127.0.0.1:%d 与保留端口冲突，正在自动分配新端口', requested_port)
+                requested_port = 0
+            else:
+                raise ProxyPortBindError(f'sing-box 端口 127.0.0.1:{requested_port} 与保留端口冲突', port=requested_port)
+
+        tried_ports: Set[int] = set(excluded)
+        attempts = 5 if (requested_port == 0 or self.allow_port_fallback) else 1
         last_error: Optional[Exception] = None
 
-        for _ in range(attempts):
-            chosen_port = requested_port if requested_port > 0 else _allocate_loopback_port()
+        for attempt in range(attempts):
+            if self.data_dir is not None:
+                run_dir = self.data_dir / 'sing-box-run'
+                ensure_private_dir(run_dir, mode=0o700)
+            else:
+                if self._temp_dir is None:
+                    self._temp_dir = tempfile.TemporaryDirectory(prefix='agy-singbox-')
+                run_dir = Path(self._temp_dir.name)
+
+            if attempt == 0 and requested_port > 0:
+                chosen_port = requested_port
+            else:
+                use_stable = self.prefer_stable_port and attempt < attempts - 1
+                chosen_port = _allocate_loopback_port(prefer_stable=use_stable, exclude_ports=tried_ports)
+
             sb_config = build_singbox_config(self.chain, chosen_port, singbox_version=version_tuple)
             token = secrets.token_hex(8)
             cfg_path = run_dir / f'sb-{token}.json'
@@ -525,7 +554,13 @@ class SingBoxBridge:
                         pass
                 last_error = exc
                 await self.close()
-                if requested_port > 0:
+                is_bind_failure = isinstance(exc, ProxyPortBindError)
+                if not is_bind_failure:
+                    raise
+                tried_ports.add(chosen_port)
+                if attempt == 0 and requested_port > 0 and self.allow_port_fallback:
+                    logging.warning('sing-box 绑定预设端口 127.0.0.1:%d 失败，正在自动分配新端口重试', chosen_port)
+                if attempt + 1 >= attempts:
                     raise
 
         raise ValueError(str(last_error or 'sing-box 代理桥启动失败'))
@@ -539,6 +574,8 @@ class SingBoxBridge:
             if code is not None:
                 err_snippet = self._read_stderr_snippet()
                 detail = f'：{err_snippet}' if err_snippet else ''
+                if is_singbox_port_bind_error(err_snippet):
+                    raise ProxyPortBindError(f'sing-box 启动失败（退出码 {code}）{detail}', port=port)
                 raise ValueError(f'sing-box 启动失败（退出码 {code}）{detail}')
             try:
                 reader, writer = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', port), 0.25)
@@ -560,7 +597,7 @@ class SingBoxBridge:
             return ''
         try:
             raw = log_path.read_bytes()[-4096:]
-            text = raw.decode('utf-8', errors='replace').strip()
+            text = _ANSI_ESCAPE_RE.sub('', raw.decode('utf-8', errors='replace')).strip()
         except OSError:
             return ''
         if not text:

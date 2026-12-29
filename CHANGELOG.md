@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.5 — 2026-12-29
+
+- **修复持久化共享代理端口（`shared_proxy_port`）被其他程序或系统保留段占用时导致 `sing-box` 启动失败、整个控制中心无法打开的问题**：
+  - [outbound_proxy.py](outbound_proxy.py)、[singbox_runtime.py](singbox_runtime.py)：新增稳定回环端口分配器 `allocate_loopback_port(prefer_stable=True)`，优先在 `22000–31999` 非临时端口区间内分配（彻底避开 Windows/macOS `49152–65535` 与 Linux `32768–60999` 动态临时端口池及常见 Hyper-V/WSL2 排除段）；精准识别 Windows `WSAEACCES`/`WSAEADDRINUSE`（含中英文错误文案）及 POSIX `EADDRINUSE`/`EACCES` 端口绑定失败并触发自动换端口重试，非端口错误继续即时失败不掩盖真实原因；同时清理 `sing-box` 错误输出中的 ANSI 转义色码，修复临时运行目录重试清理竞态。
+  - [server.py](server.py)：`prepare_engine_proxy` 优先尝试沿用已有 `shared_proxy_port`（保持自动更新热接管体验），遇到端口被占或权限拒绝时自动切换至新分配的稳定端口并立即持久化覆盖 `config.json`；`resources()` 启动阶段若出站代理桥因非端口原因不可恢复失败，记录错误状态与 CLI 不可用隔离标记而不令控制中心整体崩溃，方便用户直接在大厅排查修复（同时继续严格阻止绑定节点账号走直连）。
+  - [tests/test_proxy_protocols.py](tests/test_proxy_protocols.py)：补充端口绑定报错识别、非临时端口分配、`sing-box` / 纯 Python 代理桥冲突自动回退与持久化、非端口错误快速失败及控制中心启动韧性回归测试。
+
 ## 0.14.4 — 2026-12-29
 
 - **修复 Linux / Supervisor 网页版在线更新崩溃导致永久卡在「更新中」且无法切换账号的问题**：

@@ -395,14 +395,39 @@ class SuiteState:
         if self.outbound_bridge and getattr(self.outbound_bridge,'signature',object())==sig and (not target or self.outbound_bridge.is_alive()):
             self.publish_cli_proxy(self.session_ops.runtime(),profile,self.engine_proxy_url)
             return self.engine_proxy_url
-        if self.outbound_bridge: await self.outbound_bridge.close()
+        if self.outbound_bridge:
+            await self.outbound_bridge.close()
+            self.outbound_bridge=None
+            self.engine_proxy_url=None
         data_dir=getattr(self,'data',None) or getattr(self.proxies,'data_dir',None)
-        self.outbound_bridge=OutboundProxy(target,data_dir=data_dir,config=getattr(self,'cfg',None))
-        self.outbound_bridge.port=int(self.cfg.get('shared_proxy_port',0))
-        await self.outbound_bridge.__aenter__()
-        self.engine_proxy_url=self.outbound_bridge.url
-        if self.engine_proxy_url and not self.cfg.get('shared_proxy_port'):
-            self.cfg['shared_proxy_port']=urlsplit(self.engine_proxy_url).port;self.persist()
+        listen_port=int(self.cfg.get('listen_port') or 0)
+        saved_port=int(self.cfg.get('shared_proxy_port') or 0)
+        preferred_port=saved_port if (1<=saved_port<=65535 and saved_port!=listen_port) else 0
+        bridge=OutboundProxy(
+            target,
+            data_dir=data_dir,
+            config=getattr(self,'cfg',None),
+            allow_port_fallback=True,
+            prefer_stable_port=True,
+            exclude_ports=(listen_port,) if listen_port>0 else (),
+        )
+        bridge.port=preferred_port
+        try:
+            await bridge.__aenter__()
+        except Exception:
+            try:
+                self.publish_cli_proxy(self.session_ops.runtime(),profile,None)
+            except Exception:
+                pass
+            raise
+        self.outbound_bridge=bridge
+        self.engine_proxy_url=bridge.url
+        bound_port=urlsplit(self.engine_proxy_url).port if self.engine_proxy_url else None
+        if bound_port and saved_port!=bound_port:
+            if preferred_port and bound_port!=preferred_port:
+                logging.warning('共享代理端口 %d 不可用，已自动切换并保存新端口 %d', preferred_port, bound_port)
+            self.cfg['shared_proxy_port']=bound_port
+            self.persist()
         self.publish_cli_proxy(self.session_ops.runtime(),profile,self.engine_proxy_url)
         return self.engine_proxy_url
     def publish_cli_proxy(self,native,profile=None,proxy_url=None,required=None):
@@ -1519,9 +1544,17 @@ async def resources(app):
         if not s.updater.busy():await s.session_ops.protect_existing()
         if not s.updater.busy():await s.initialize_account_layout()
         if not s.updater.busy() and s.profiles.get_profile(s.active):
-            await s.prepare_engine_proxy(s.profiles.get_profile(s.active))
+            try:
+                await s.prepare_engine_proxy(s.profiles.get_profile(s.active))
+            except Exception as exc:
+                s.last_error=str(exc)
+                logging.error('启动初始化出站代理桥失败，控制中心将继续启动以便排查：%s', exc, exc_info=True)
         elif not s.updater.busy() and s.session_ops.runtime():
-            await s.prepare_engine_proxy(dict(id=None,proxy_id=s.cfg.get('login_proxy_id')))
+            try:
+                await s.prepare_engine_proxy(dict(id=None,proxy_id=s.cfg.get('login_proxy_id')))
+            except Exception as exc:
+                s.last_error=str(exc)
+                logging.error('启动初始化登录代理桥失败，控制中心将继续启动以便排查：%s', exc, exc_info=True)
         s.discovery_running=True
         async def scan_existing():
             while s.discovery_running:

@@ -4,11 +4,15 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+import errno
 import hashlib
+import logging
+import re
+import secrets
 import socket
 import ssl
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional, Sequence, Set
 import urllib.request
 from urllib.parse import unquote, urlsplit
 
@@ -26,6 +30,96 @@ from proxy_protocols import (
 )
 
 
+STABLE_PROXY_PORT_MIN = 22000
+STABLE_PROXY_PORT_MAX = 31999
+
+_WIN_PORT_BIND_ERRORS = frozenset({10013, 10048, 10049})
+_POSIX_PORT_BIND_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, 'EADDRINUSE', None),
+        getattr(errno, 'EACCES', None),
+        getattr(errno, 'EADDRNOTAVAIL', None),
+    )
+    if code is not None
+)
+_SINGBOX_BIND_ERR_RE = re.compile(
+    r'(?:listen\s+(?:tcp|udp)[46]?\s+[^:\n]+:\d+:\s*bind:'
+    r'|address\s+already\s+in\s+use'
+    r'|only\s+one\s+usage\s+of\s+each\s+socket\s+address'
+    r'|access\s+a\s+socket\s+in\s+a\s+way\s+forbidden\s+by\s+its\s+access\s+permissions'
+    r'|cannot\s+assign\s+requested\s+address'
+    r'|以一种访问权限不允许的方式做了一个访问套接字的尝试'
+    r'|通常每个套接字地址)',
+    re.I,
+)
+
+
+class ProxyPortBindError(ValueError):
+    """Raised when a loopback proxy bridge cannot bind or listen on its target port."""
+
+    def __init__(self, message: str, *, port: int = 0):
+        super().__init__(message)
+        self.port = int(port or 0)
+
+
+def is_port_bind_oserror(exc: BaseException) -> bool:
+    if isinstance(exc, ProxyPortBindError):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, 'winerror', None) in _WIN_PORT_BIND_ERRORS:
+        return True
+    if getattr(exc, 'errno', None) in _POSIX_PORT_BIND_ERRNOS:
+        return True
+    return False
+
+
+def is_singbox_port_bind_error(stderr_text: str) -> bool:
+    return bool(stderr_text and _SINGBOX_BIND_ERR_RE.search(stderr_text))
+
+
+def allocate_loopback_port(
+    *,
+    prefer_stable: bool = False,
+    exclude_ports: Iterable[int] = (),
+) -> int:
+    """Allocate a bindable 127.0.0.1 TCP port.
+
+    When prefer_stable=True (for persisted shared_proxy_port), choose randomly from
+    22000-31999 — outside Windows/macOS (49152-65535) and Linux (32768-60999)
+    dynamic ephemeral ranges and typical Hyper-V/WSL2 excluded ranges — before
+    falling back to OS ephemeral allocation.
+    """
+    excluded: Set[int] = {int(p) for p in exclude_ports if p}
+    if prefer_stable:
+        span = STABLE_PROXY_PORT_MAX - STABLE_PROXY_PORT_MIN + 1
+        seen: Set[int] = set()
+        for _ in range(48):
+            candidate = STABLE_PROXY_PORT_MIN + secrets.randbelow(span)
+            if candidate in excluded or candidate in seen:
+                continue
+            seen.add(candidate)
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.bind(('127.0.0.1', candidate))
+                    sock.listen(1)
+                    return candidate
+            except OSError:
+                continue
+    for _ in range(16):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = int(sock.getsockname()[1])
+            if port not in excluded:
+                return port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return int(sock.getsockname()[1])
+
+
 def _is_basic_url(value: str) -> bool:
     if '://' not in value:
         return False
@@ -38,9 +132,21 @@ def _is_basic_url(value: str) -> bool:
 
 
 class OutboundProxy:
-    def __init__(self, target: Any, *, data_dir: Any = None, config: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        target: Any,
+        *,
+        data_dir: Any = None,
+        config: Optional[Dict[str, Any]] = None,
+        allow_port_fallback: bool = False,
+        prefer_stable_port: bool = False,
+        exclude_ports: Sequence[int] = (),
+    ):
         self._data_dir = data_dir
         self._config = config
+        self._allow_port_fallback = bool(allow_port_fallback)
+        self._prefer_stable_port = bool(prefer_stable_port)
+        self._exclude_ports = tuple(int(p) for p in exclude_ports if p)
         self._singbox = None
         self._singbox_target: Optional[Dict[str, Any]] = None
         self.server = None
@@ -101,6 +207,9 @@ class OutboundProxy:
                 data_dir=self._data_dir or self._singbox_target.get('data_dir'),
                 port=self.port,
                 config=self._config,
+                allow_port_fallback=self._allow_port_fallback,
+                prefer_stable_port=self._prefer_stable_port,
+                exclude_ports=self._exclude_ports,
             )
             await self._singbox.__aenter__()
             self.url = self._singbox.url
@@ -108,10 +217,38 @@ class OutboundProxy:
             return self
 
         if self.upstream:
-            self.server = await asyncio.start_server(self.handle, '127.0.0.1', self.port, limit=65536)
-            bound_port = self.server.sockets[0].getsockname()[1]
-            self.port = bound_port
-            self.url = 'http://127.0.0.1:%d' % bound_port
+            requested_port = int(self.port or 0)
+            excluded: Set[int] = set(self._exclude_ports)
+            if requested_port > 0 and requested_port in excluded:
+                if self._allow_port_fallback:
+                    logging.warning('预设共享代理端口 127.0.0.1:%d 与保留端口冲突，正在自动分配新端口', requested_port)
+                    requested_port = 0
+                else:
+                    raise ProxyPortBindError(f'代理桥端口 127.0.0.1:{requested_port} 与保留端口冲突', port=requested_port)
+            tried_ports: Set[int] = set(excluded)
+            attempts = 5 if (requested_port == 0 or self._allow_port_fallback) else 1
+            for attempt in range(attempts):
+                if attempt == 0 and requested_port > 0:
+                    candidate = requested_port
+                elif self._prefer_stable_port and attempt < attempts - 1:
+                    candidate = allocate_loopback_port(prefer_stable=True, exclude_ports=tried_ports)
+                else:
+                    candidate = 0
+                try:
+                    self.server = await asyncio.start_server(self.handle, '127.0.0.1', candidate, limit=65536)
+                    bound_port = self.server.sockets[0].getsockname()[1]
+                    self.port = bound_port
+                    self.url = 'http://127.0.0.1:%d' % bound_port
+                    return self
+                except OSError as exc:
+                    if not is_port_bind_oserror(exc):
+                        raise
+                    if candidate > 0:
+                        tried_ports.add(candidate)
+                    if attempt == 0 and requested_port > 0 and self._allow_port_fallback:
+                        logging.warning('出站代理桥绑定预设端口 127.0.0.1:%d 失败（%s），正在自动分配新端口重试', requested_port, exc)
+                    if attempt + 1 >= attempts:
+                        raise
         return self
 
     async def __aexit__(self, *exc):
@@ -267,8 +404,24 @@ class OutboundProxy:
             self.connections.discard(task)
 
 
-def create_proxy_bridge(target: Any, data_dir: Any = None, port: int = 0, config: Optional[Dict[str, Any]] = None) -> OutboundProxy:
-    bridge = OutboundProxy(target, data_dir=data_dir, config=config)
+def create_proxy_bridge(
+    target: Any,
+    data_dir: Any = None,
+    port: int = 0,
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    allow_port_fallback: bool = False,
+    prefer_stable_port: bool = False,
+    exclude_ports: Sequence[int] = (),
+) -> OutboundProxy:
+    bridge = OutboundProxy(
+        target,
+        data_dir=data_dir,
+        config=config,
+        allow_port_fallback=allow_port_fallback,
+        prefer_stable_port=prefer_stable_port,
+        exclude_ports=exclude_ports,
+    )
     bridge.port = int(port or 0)
     return bridge
 
