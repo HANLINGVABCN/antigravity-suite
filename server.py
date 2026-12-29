@@ -1330,7 +1330,20 @@ async def api(request):
     if path=='system/service-restart' and method=='POST':
         return web.json_response(dict(ok=True,**await s.service_restart.start()),status=202)
     if path=='system/config':
-        if method=='GET': return ok(**{k:s.cfg.get(k) for k in ['listen_host','listen_port','auth_user']})
+        from privacy import (
+            external_link_client_config,
+            validate_external_link_allowlist,
+            validate_external_link_policy,
+        )
+        if method=='GET':
+            link_cfg=external_link_client_config(s.cfg)
+            return ok(
+                **{k:s.cfg.get(k) for k in ['listen_host','listen_port','auth_user']},
+                external_link_policy=link_cfg['policy'],
+                external_link_allowlist=link_cfg['allowlist'],
+                external_link_default_allowlist=link_cfg['default_allowlist'],
+                external_link_protected_domains=link_cfg['protected_domains'],
+            )
         if method=='POST':
             async with s.lock,s.auth_lock:
                 port=d.get('listen_port',s.cfg['listen_port'])
@@ -1341,6 +1354,10 @@ async def api(request):
                 if password and len(password)<12: raise ValueError('新密码至少需要 12 个字符')
                 from security_api import commit_security
                 updates={}
+                if 'external_link_policy' in d:
+                    updates['external_link_policy']=validate_external_link_policy(d.get('external_link_policy'))
+                if 'external_link_allowlist' in d:
+                    updates['external_link_allowlist']=validate_external_link_allowlist(d.get('external_link_allowlist'))
                 if password or changed_user!=s.cfg['auth_user']:
                     from security_api import verify_current
                     updates.update(await verify_current(s,request,d))
@@ -1351,6 +1368,48 @@ async def api(request):
                 changed=int(port)!=s.cfg['listen_port'];updates.update(listen_port=int(port),auth_user=changed_user)
                 commit_security(s,updates,keep_transport=request.transport)
             return ok(restart_required=changed)
+    if path=='system/external-links':
+        from privacy import (
+            external_link_client_config,
+            validate_external_link_allowlist,
+            validate_external_link_policy,
+        )
+        if method=='GET':
+            return ok(**external_link_client_config(s.cfg))
+        if method=='POST':
+            async with s.lock,s.auth_lock:
+                from security_api import commit_security
+                updates={}
+                if 'policy' in d:
+                    updates['external_link_policy']=validate_external_link_policy(d.get('policy'))
+                if 'allowlist' in d:
+                    updates['external_link_allowlist']=validate_external_link_allowlist(d.get('allowlist'))
+                if updates:
+                    commit_security(s,updates,keep_transport=request.transport)
+            return ok(**external_link_client_config(s.cfg))
+    if path=='system/external-links/allow' and method=='POST':
+        from privacy import external_link_client_config, normalize_link_domain
+        raw_target=d.get('domain')
+        if not raw_target and isinstance(d.get('url'),str):
+            raw_target=urlsplit(d['url'].strip()).hostname or ''
+        domain=normalize_link_domain(raw_target)
+        async with s.lock,s.auth_lock:
+            from security_api import commit_security
+            current=external_link_client_config(s.cfg)['allowlist']
+            if domain not in current:
+                if len(current)>=200: raise ValueError('自定义信任域名数量不能超过 200 个')
+                current=current+[domain]
+                commit_security(s,{'external_link_allowlist':current},keep_transport=request.transport)
+        return ok(domain=domain,**external_link_client_config(s.cfg))
+    if path=='system/external-links/remove' and method=='POST':
+        from privacy import external_link_client_config
+        target=str(d.get('domain') or '').strip().lower().rstrip('.')
+        if not target: raise ValueError('请指定要移除的域名')
+        async with s.lock,s.auth_lock:
+            from security_api import commit_security
+            current=[item for item in external_link_client_config(s.cfg)['allowlist'] if item!=target]
+            commit_security(s,{'external_link_allowlist':current},keep_transport=request.transport)
+        return ok(**external_link_client_config(s.cfg))
     if path.startswith('system/security/'):
         from security_api import security_api
         return await security_api(request,s,path,d)

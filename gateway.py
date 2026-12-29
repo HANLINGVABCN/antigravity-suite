@@ -7,7 +7,7 @@ from http.cookies import SimpleCookie
 from aiohttp import ClientError, ClientTimeout, WSMsgType, web
 from multidict import CIMultiDict
 from yarl import URL
-from privacy import CLIENT_IP_HEADERS, inject_privacy, is_telemetry_path, normalize_upstream_headers, privacy_headers
+from privacy import CLIENT_IP_HEADERS, external_link_client_config, inject_privacy, is_telemetry_path, normalize_upstream_headers, privacy_headers
 from logout_protection import blocks_logout, blocks_ws_logout, WARNING
 from client_assets import ClientAssets,script_response
 
@@ -181,7 +181,7 @@ async def proxy(request, _retried=False):
                 # Version the native entry script so a refresh loads the full action guard.
                 data=re.sub(br'(<script\b[^>]*\bsrc=["\x27])(/main\.js)(?:\?[^"\x27]*)?(["\x27])',
                     lambda match:match[1]+match[2]+b'?agy_suite='+version.encode()+match[3],data,flags=re.I)
-                data = inject_privacy(data, state.active)
+                data = inject_privacy(data, state.active, link_config=external_link_client_config(state.cfg))
                 scripts=b'<script src="/__suite/stream-transport.js"></script><script src="/__suite/ide-ready.js"></script><script src="/__suite/runtime-watch.js"></script>'
                 head=re.search(br'<head\b[^>]*>',data,re.I)
                 data=data[:head.end()]+scripts+data[head.end():] if head else scripts+data

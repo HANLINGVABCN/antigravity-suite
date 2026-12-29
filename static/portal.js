@@ -140,6 +140,66 @@ let currentStatus = null;
         }
 
         let settingsOriginalUser = "";
+        let settingsExternalLinkAllowlist = [];
+        function renderExternalLinkAllowlist() {
+            const container = document.getElementById("settings-link-allowlist");
+            if (!container) return;
+            if (!settingsExternalLinkAllowlist.length) {
+                container.innerHTML = '<span style="font-size:12px;color:var(--text-muted);">暂无自定义域名（点击 IDE 内未知外链的「始终信任」也会自动记录在此）</span>';
+                return;
+            }
+            container.innerHTML = settingsExternalLinkAllowlist.map(domain => (
+                `<span class="link-chip"><code>${escapeHtml(domain)}</code>` +
+                `<button type="button" class="link-chip-remove" aria-label="移除 ${escapeHtml(domain)}" onclick="removeExternalLinkDomain('${escapeHtml(domain)}')">×</button></span>`
+            )).join("");
+        }
+        function renderDefaultLinkDomains(domains) {
+            const container = document.getElementById("settings-link-defaults");
+            if (!container) return;
+            container.innerHTML = (domains || []).map(d => `<span class="link-chip is-default"><code>${escapeHtml(d)}</code></span>`).join("");
+        }
+        function setExternalLinkStatus(text, isError = false) {
+            const el = document.getElementById("settings-link-status");
+            if (!el) return;
+            el.textContent = text || "";
+            el.style.color = isError ? "#fca5a5" : "#6ee7b7";
+        }
+        async function addExternalLinkDomain() {
+            const input = document.getElementById("settings-link-domain-input");
+            const raw = (input?.value || "").trim();
+            if (!raw) { setExternalLinkStatus("请先输入要信任的非 Google 域名", true); return; }
+            setExternalLinkStatus("");
+            try {
+                const res = await fetch("/__suite/api/system/external-links/allow", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ domain: raw })
+                });
+                const data = await res.json();
+                settingsExternalLinkAllowlist = Array.isArray(data.allowlist) ? data.allowlist : settingsExternalLinkAllowlist;
+                if (input) input.value = "";
+                renderExternalLinkAllowlist();
+                setExternalLinkStatus(`已添加可信域名：${data.domain}（刷新 IDE 页面后生效）`);
+            } catch (error) {
+                setExternalLinkStatus(error.message, true);
+            }
+        }
+        async function removeExternalLinkDomain(domain) {
+            setExternalLinkStatus("");
+            try {
+                const res = await fetch("/__suite/api/system/external-links/remove", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ domain })
+                });
+                const data = await res.json();
+                settingsExternalLinkAllowlist = Array.isArray(data.allowlist) ? data.allowlist : [];
+                renderExternalLinkAllowlist();
+                setExternalLinkStatus(`已移除：${domain}`);
+            } catch (error) {
+                setExternalLinkStatus(error.message, true);
+            }
+        }
         async function openServiceSettings() {
             await cancelAuthenticatorSetup();
             const data = await (await fetch("/__suite/api/system/config")).json();
@@ -148,6 +208,14 @@ let currentStatus = null;
             document.getElementById("settings-user").value = data.auth_user;
             document.getElementById("settings-current").value = "";
             document.getElementById("settings-new").value = "";
+            const policySel = document.getElementById("settings-link-policy");
+            if (policySel) policySel.value = data.external_link_policy || "smart";
+            settingsExternalLinkAllowlist = Array.isArray(data.external_link_allowlist) ? data.external_link_allowlist.slice() : [];
+            const domainInput = document.getElementById("settings-link-domain-input");
+            if (domainInput) domainInput.value = "";
+            setExternalLinkStatus("");
+            renderExternalLinkAllowlist();
+            renderDefaultLinkDomains(data.external_link_default_allowlist || []);
             clearRecoveryDisplay();
             document.getElementById("mfa-current-code").value = "";
             await loadAuthenticatorStatus();
@@ -157,10 +225,13 @@ let currentStatus = null;
         async function saveServiceSettings() {
             const user = document.getElementById("settings-user").value.trim();
             const password = document.getElementById("settings-new").value;
+            const linkPolicy = document.getElementById("settings-link-policy")?.value || "smart";
             const result = await (await fetch("/__suite/api/system/config", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
                 listen_port:Number(document.getElementById("settings-port").value),auth_user:user,
                 current_password:document.getElementById("settings-current").value,auth_pass:password,
-                code:document.getElementById("mfa-current-code").value.trim()})})).json();
+                code:document.getElementById("mfa-current-code").value.trim(),
+                external_link_policy:linkPolicy,
+                external_link_allowlist:settingsExternalLinkAllowlist})})).json();
             closeModals();
             if (result.restart_required) alert("设置已保存。重新打开“服务设置”并点击“重启后台服务”后，新端口才生效；请同步调整反代或 SSH 转发的目标端口。");
             if (password || user !== settingsOriginalUser) suiteNavigateTop("/");

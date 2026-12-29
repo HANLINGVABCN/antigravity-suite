@@ -533,6 +533,32 @@
         <button type="button" class="btn btn-secondary" style="margin-top:8px;" onclick="downloadRecoveryCodes()">下载恢复码</button>
     </div>
 </div>
+<div id="external-link-settings" class="settings-card">
+    <strong>🔗 外链放行策略（Web IDE 隐私防护）</strong>
+    <p class="settings-card-guard">🛡️ CSP 跨域子资源阻断、Referrer 清除、WebRTC 禁用、遥测静默与 3xx 外部跳转拦截<strong>永久开启</strong>；Google 相关域名<strong>永久受保护、永不自动直开</strong>。</p>
+    <div class="form-group" style="margin-bottom:10px;">
+        <label for="settings-link-policy">外链点击处理模式</label>
+        <select class="form-control" id="settings-link-policy">
+            <option value="smart">智能放行（默认 · 可信开发域直开，未知域确认，Google 域警告）</option>
+            <option value="confirm_all">全部弹窗确认（所有外链均先确认，Google 域标红警告）</option>
+            <option value="strict">严格拦截（拦截全部外链，仅展示链接与一键复制）</option>
+        </select>
+    </div>
+    <div class="form-group" style="margin-bottom:10px;">
+        <label for="settings-link-domain-input">自定义可信非 Google 域名白名单</label>
+        <div class="proxy-select-row">
+            <input class="form-control" id="settings-link-domain-input" placeholder="如 docs.example.com 或 *.example.com（禁止 Google 域名）">
+            <button type="button" class="btn btn-secondary proxy-inline-add" id="btn-add-link-domain" onclick="addExternalLinkDomain()">+ 添加</button>
+        </div>
+        <div id="settings-link-status" role="status" class="settings-link-status"></div>
+        <div id="settings-link-allowlist" class="link-chip-list"></div>
+    </div>
+    <details class="settings-link-details">
+        <summary>查看内置可信非 Google 开发域与 Google 保护说明</summary>
+        <div id="settings-link-defaults" class="link-chip-list" style="margin-top:8px;"></div>
+        <p style="font-size:12px;color:#fca5a5;margin:8px 0 0;">受保护域（含 google.com / googleapis.com / gstatic.com / googleusercontent.com / antigravity.google / youtube.com / gmail.com / firebaseapp.com / google.co.* / google.com.* 等及其所有子域）无法加入白名单，避免在外部浏览器直开暴露真实 IP。</p>
+    </details>
+</div>
 </div><div class="modal-footer"><button class="btn btn-secondary" onclick="closeModals()">取消</button>
 <button class="btn btn-primary" onclick="saveServiceSettings()">保存设置</button></div></div></div>
 <div class="modal-mask" id="modal-file-editor" hidden><div class="modal" style="width:min(90vw,800px)">

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.2 — 2026-12-29
+
+- **Web IDE 外链拦截升级为「三级分级放行策略」（100% 保持 Google 养号零泄露隔离，解决插件登录按钮与常用外链无法点击的痛点）**：
+  - [privacy.py](privacy.py)、[config.py](config.py)、[gateway.py](gateway.py)、[server.py](server.py)：保持严格 CSP 响应头、`Referrer-Policy: no-referrer`、WebRTC/遥测屏蔽及 3xx 外部跳转 403 拦截 100% 原样不变；新增持久化配置 `external_link_policy`（`smart` 默认 / `confirm_all` / `strict`）与 `external_link_allowlist`，硬编码不可绕过的 Google 保护域列表（`*.google.com`、`*.googleapis.com`、`*.gstatic.com`、`antigravity.google`、`*.youtube.com`、`gmail.com` 等）并在后端 API 严格拒收加入白名单；新增 `/__suite/api/system/external-links` 及一键信任接口 `/__suite/api/system/external-links/allow`。
+  - [static/privacy.js](static/privacy.js)：仅放行 `http:`/`https:` 且严格校验真实用户点击手势（`event.isTrusted` / `userActivation`），所有外链均强制 `noopener,noreferrer` 打开；Google 保护域永不自动直开并弹出红色风险提示（主操作「📋 复制链接」供粘贴至住宅代理浏览器）；`github.com` 等内置非 Google 开发域在智能模式下直接放行（修复 GitHub 插件登录按钮无法点击，远端检测到 `localhost` 回调时主动提醒）；未知域名弹出真实域名核对框并支持「始终信任该域名并打开」持久化；严格模式提示条亦升级附带完整 URL 与「📋 复制链接」按钮。
+  - [static/portal.html](static/portal.html)、[static/portal.js](static/portal.js)、[static/portal.css](static/portal.css)：服务设置面板新增「外链放行策略」管理卡片，支持切换放行模式与增删自定义信任域名。
+  - [tests/test_privacy_hardening.py](tests/test_privacy_hardening.py)、[tests/test_portal_browser.py](tests/test_portal_browser.py)：新增 Google 保护域拒入白名单、API 持久化与配置注入、Node.js 分级放行矩阵与 Chromium 端到端回归测试。
+
 ## 0.14.1 — 2026-12-29
 
 - **修复 Windows 在线下载/更新 `sing-box.exe` 时临时文件缺少 `.exe` 后缀导致自检失败的问题**：

@@ -50,7 +50,10 @@ def default_config(data_dir=None):
                runtime_home=str(data_dir / 'runtime-home'), profiles_dir=str(data_dir / 'profiles'),
                backend_scheme='https', backend_verify_tls=False, trusted_proxy=False,
                local_mode=IS_WINDOWS, enforce_managed_launch=IS_WINDOWS, overlay_enabled=IS_WINDOWS,
-               cookie_secure='auto', core_deb_url='https://storage.googleapis.com/antigravity-public/antigravity-hub/2.29.0-5723181030440960/'+artifact+'/Antigravity.deb')
+               cookie_secure='auto',
+               external_link_policy='smart',
+               external_link_allowlist=[],
+               core_deb_url='https://storage.googleapis.com/antigravity-public/antigravity-hub/2.29.0-5723181030440960/'+artifact+'/Antigravity.deb')
 
 def resolve_data_dir(data_dir=None):
     if data_dir is not None:

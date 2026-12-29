@@ -934,3 +934,74 @@ def test_floating_portal_overlay_returns_without_reload_when_unchanged_and_reloa
     assert len(ide_loads)==2
     assert state.active==other['id']
     page.unroute(portal['url']+'/',serve_ide)
+
+
+def test_external_link_policy_settings_and_tiered_ide_interception(portal):
+    page=portal['page'];state=portal['state']
+    page.goto(portal['url']+'/?portal=1')
+
+    # 1. Configure external link settings in Service Settings modal
+    page.locator('button:has-text("服务设置")').click()
+    pw.expect(page.locator('#modal-service-settings')).to_be_visible()
+    pw.expect(page.locator('#settings-link-policy')).to_have_value('smart')
+    # Google domain must be rejected
+    page.locator('#settings-link-domain-input').fill('accounts.google.com')
+    page.locator('#btn-add-link-domain').click()
+    pw.expect(page.locator('#settings-link-status')).to_contain_text('Google')
+    # Non-Google domain succeeds and renders removable chip
+    page.locator('#settings-link-domain-input').fill('docs.custom-dev.org')
+    page.locator('#btn-add-link-domain').click()
+    pw.expect(page.locator('#settings-link-allowlist')).to_contain_text('docs.custom-dev.org')
+    assert 'docs.custom-dev.org' in state.cfg.get('external_link_allowlist',[])
+    page.locator('#modal-service-settings .dialog-close').click()
+    pw.expect(page.locator('#modal-service-settings')).to_be_hidden()
+
+    # 2. Verify live tiered interception inside IDE page loaded with privacy.js
+    state.cfg['external_link_policy']='smart'
+    ide_html='''<!doctype html><html><head>
+        <script>
+            window.__opened = [];
+            window.open = function(u, t, f){ window.__opened.push({u,t,f}); return {closed:false}; };
+            window.__SUITE_PROFILE_ID__ = "test";
+            window.__SUITE_LINK_POLICY__ = {
+                policy: "smart",
+                default_allowlist: ["github.com","*.github.com"],
+                allowlist: ["docs.custom-dev.org"],
+                protected_domains: ["google.com","googleapis.com","antigravity.google"],
+                local_mode: true
+            };
+        </script>
+        <script src="/__suite/privacy.js"></script>
+    </head><body>
+        <button id="btn-gh" onclick="window.open('https://github.com/login/device','_blank')">GitHub OAuth</button>
+        <a id="a-google" href="https://accounts.google.com/o/oauth2/v2/auth">Google</a>
+        <a id="a-unknown" href="https://unknown.example.org/auth">Unknown</a>
+    </body></html>'''
+    page.route(portal['url']+'/mock-ide-links',lambda r: r.fulfill(status=200,content_type='text/html',body=ide_html))
+    page.goto(portal['url']+'/mock-ide-links')
+
+    # GitHub OAuth button opens directly with noopener,noreferrer
+    page.locator('#btn-gh').click()
+    opened=page.evaluate('window.__opened')
+    assert len(opened)==1 and opened[0]['u']=='https://github.com/login/device' and 'noopener' in opened[0]['f'] and 'noreferrer' in opened[0]['f']
+
+    # Google link NEVER auto-opens; opens red warning modal with Copy Link button
+    page.locator('#a-google').click()
+    pw.expect(page.locator('#ag-privacy-link-modal')).to_be_visible()
+    pw.expect(page.locator('#ag-privacy-link-modal')).to_contain_text('accounts.google.com')
+    pw.expect(page.locator('#ag-privacy-link-modal')).to_contain_text('📋 复制链接')
+    assert len(page.evaluate('window.__opened'))==1
+    page.locator('#ag-privacy-link-modal button:has-text("取消")').click()
+    pw.expect(page.locator('#ag-privacy-link-modal')).to_be_hidden()
+
+    # Unknown link opens confirmation modal; clicking "始终信任该域名并打开" persists via API and opens with noopener,noreferrer
+    page.locator('#a-unknown').click()
+    pw.expect(page.locator('#ag-privacy-link-modal')).to_be_visible()
+    pw.expect(page.locator('#ag-privacy-link-modal')).to_contain_text('unknown.example.org')
+    with page.expect_response(lambda resp: resp.url.endswith('/__suite/api/system/external-links/allow') and resp.status==200):
+        page.locator('#ag-privacy-link-modal button:has-text("始终信任该域名并打开")').click()
+    pw.expect(page.locator('#ag-privacy-link-modal')).to_be_hidden()
+    assert 'unknown.example.org' in state.cfg.get('external_link_allowlist',[])
+    opened=page.evaluate('window.__opened')
+    assert len(opened)==2 and opened[1]['u']=='https://unknown.example.org/auth' and 'noopener' in opened[1]['f']
+    page.unroute(portal['url']+'/mock-ide-links')
