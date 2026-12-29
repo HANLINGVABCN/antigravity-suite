@@ -1474,26 +1474,19 @@ async def page(request):
             return web.json_response(dict(ok=True),status=202)
         if operation=='restart':s.request_start(s.active,restart=True);return web.json_response(dict(ok=True),status=202)
         raise web.HTTPBadRequest()
-    if request.path=='/__suite/floating.js': return web.FileResponse(s.static/'floating.js')
-    if request.path=='/__suite/privacy.js': return web.FileResponse(s.static/'privacy.js')
-    if request.path=='/__suite/proxy-editor.js': return web.FileResponse(s.static/'proxy-editor.js')
-    if request.path=='/__suite/security.js': return web.FileResponse(s.static/'security.js')
-    if request.path=='/__suite/portal-ui.js': return web.FileResponse(s.static/'portal-ui.js')
-    if request.path=='/__suite/portal.js': return web.FileResponse(s.static/'portal.js')
-    if request.path=='/__suite/transfer-feedback.js': return web.FileResponse(s.static/'transfer-feedback.js')
-    if request.path=='/__suite/core-toggle.js': return web.FileResponse(s.static/'core-toggle.js')
-    if request.path=='/__suite/service-restart.js': return web.FileResponse(s.static/'service-restart.js')
-    if request.path=='/__suite/update.js': return web.FileResponse(s.static/'update.js')
-    if request.path=='/__suite/logout-guard.js': return web.FileResponse(s.static/'logout-guard.js')
-    if request.path=='/__suite/stream-transport.js': return web.FileResponse(s.static/'stream-transport.js')
-    if request.path=='/__suite/ide-ready.js': return web.FileResponse(s.static/'ide-ready.js')
-    if request.path=='/__suite/runtime-watch.js': return web.FileResponse(s.static/'runtime-watch.js')
+    if request.path in (
+        '/__suite/floating.js','/__suite/privacy.js','/__suite/proxy-editor.js','/__suite/security.js',
+        '/__suite/portal-ui.js','/__suite/portal.js','/__suite/transfer-feedback.js','/__suite/core-toggle.js',
+        '/__suite/service-restart.js','/__suite/update.js','/__suite/logout-guard.js','/__suite/stream-transport.js',
+        '/__suite/ide-ready.js','/__suite/runtime-watch.js',
+    ):
+        return web.FileResponse(s.static/request.path.rsplit('/',1)[1],headers={'Content-Type':'application/javascript; charset=utf-8'})
     if request.path=='/__suite/native-stream':
         from stream_transport import subscription
         return await subscription(request)
-    if request.path=='/__suite/portal.css': return web.FileResponse(s.static/'portal.css')
+    if request.path=='/__suite/portal.css': return web.FileResponse(s.static/'portal.css',headers={'Content-Type':'text/css; charset=utf-8'})
     if request.path=='/__suite/portal' or (request.path=='/' and 'portal' in request.query):
-        return web.FileResponse(s.static/'portal.html',headers={'Cache-Control':'no-store'})
+        return web.FileResponse(s.static/'portal.html',headers={'Cache-Control':'no-store','Content-Type':'text/html; charset=utf-8'})
     if request.path.startswith('/__suite/'): raise web.HTTPNotFound()
     if request.path=='/' and request.method in ('GET','HEAD'):
         await s.refresh_runtime_status()

@@ -257,7 +257,7 @@ def inject_privacy(html, profile_id, link_config=None):
     policy_json = json.dumps(policy_payload, ensure_ascii=True, separators=(',', ':')).replace('<', '\\u003c')
     boot = ('<script>window.__SUITE_PROFILE_ID__=' + setting +
             ';window.__SUITE_LINK_POLICY__=' + policy_json + ';</script>'
-            '<script src="/__suite/privacy.js"></script>').encode()
+            '<script charset="utf-8" src="/__suite/privacy.js"></script>').encode()
     match = re.search(rb'<head\b[^>]*>', html, re.I)
     pos = match.end() if match else 0
     return html[:pos] + boot + html[pos:]

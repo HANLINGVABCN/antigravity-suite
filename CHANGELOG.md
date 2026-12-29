@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.3 — 2026-12-29
+
+- **修复 `/__suite/*.js` 静态脚本响应头未显式声明 `charset=utf-8` 导致无 `<meta charset>` 页面中外链提示框中文乱码的问题**：
+  - [server.py](server.py)、[privacy.py](privacy.py)：为全部 `/__suite/*.js`、`/portal.css`、`portal.html` 显式附加 `charset=utf-8`，并为注入脚本添加 `charset="utf-8"`，确保所有反代与浏览器环境下中文提示 100% 正常渲染。
+
 ## 0.14.2 — 2026-12-29
 
 - **Web IDE 外链拦截升级为「三级分级放行策略」（100% 保持 Google 养号零泄露隔离，解决插件登录按钮与常用外链无法点击的痛点）**：

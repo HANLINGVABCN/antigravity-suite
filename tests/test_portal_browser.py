@@ -977,7 +977,7 @@ def test_external_link_policy_settings_and_tiered_ide_interception(portal):
         <a id="a-google" href="https://accounts.google.com/o/oauth2/v2/auth">Google</a>
         <a id="a-unknown" href="https://unknown.example.org/auth">Unknown</a>
     </body></html>'''
-    page.route(portal['url']+'/mock-ide-links',lambda r: r.fulfill(status=200,content_type='text/html',body=ide_html))
+    page.route(portal['url']+'/mock-ide-links',lambda r: r.fulfill(status=200,content_type='text/html; charset=utf-8',body=ide_html))
     page.goto(portal['url']+'/mock-ide-links')
 
     # GitHub OAuth button opens directly with noopener,noreferrer
