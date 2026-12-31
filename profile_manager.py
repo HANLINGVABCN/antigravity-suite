@@ -305,12 +305,13 @@ class ProfileManager:
         return saved
 
     def restore_profile(self,p_id):
-        from account_storage import archive_bytes,read_working_bytes,write_working_bytes
+        from account_storage import archive_bytes,has_working_slot_conflict,read_working_bytes,write_working_bytes
         if self.native_runtime.selected or self.native_runtime.spec_for(p_id):
             self.native_runtime.activate(p_id);self.bind_home(p_id);return True
         self.bind_home(p_id)
         value=archive_bytes(self,p_id)
-        if read_working_bytes(self.home)!=value:write_working_bytes(self.home,value)
+        if read_working_bytes(self.home)!=value or has_working_slot_conflict(self.home,value):
+            write_working_bytes(self.home,value)
         return True
 
     def export_profile(self,p_id,output_path,proxy=None,include_history=False):

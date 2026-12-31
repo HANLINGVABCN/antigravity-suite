@@ -52,10 +52,23 @@ async def auth_status(state, force=False, progress=None):
             token=await rpc('HasAuthToken');present=bool(token.get('hasToken'))
             auth=(await rpc('GetAuthStatus')).get('authResult',{}) if present else {}
             authorized=bool(auth.get('hasValidAuth'))
-            kind='ok' if authorized else 'ineligible' if 'ineligible' in auth else 'login_required'
+            if authorized:
+                kind='ok'
+            elif 'tosViolation' in auth or 'tos_violation' in auth:
+                kind='tos_violation'
+            elif 'verificationRequired' in auth or 'verification_required' in auth:
+                kind='validation_required'
+            elif 'ineligible' in auth:
+                kind='ineligible'
+            else:
+                kind='login_required'
             message=str(auth.get('uiMessage') or '')
             reason='本次检测通过：Google 登录和账号权限响应正常' if authorized else '可能是凭据过期、账号权限不足或服务暂时不可用；请重新检测或检查授权'
-            if kind=='ineligible' and any(word in message.lower() for word in ('location','region','country','地区')):
+            if kind=='tos_violation':
+                reason='账号已被 Google 停用（违反服务条款 TOS_VIOLATION），无法使用模型服务'
+            elif kind=='validation_required':
+                reason='账号触发 Google 安全验证，需完成验证后才能继续使用'
+            elif kind=='ineligible' and any(word in message.lower() for word in ('location','region','country','地区')):
                 reason='可能是账号地区、出口地区识别或 Google 服务地区限制导致资格检查未通过'
             elif kind=='ineligible':reason='可能是账号资格、套餐权限或服务可用性检查未通过'
             elif not present:reason='可能是尚未完成登录、授权凭据缺失或登录已失效'

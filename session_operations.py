@@ -125,10 +125,21 @@ class SessionOperations:
                     spec=None
                 if spec is None:spec=self.runtime(create=True)
                 s.profiles.native_runtime.validate(spec)
-                from account_storage import read_working_bytes,write_working_bytes
-                token=Path(spec['native_home'])/'.gemini/jetski-standalone-oauth-token'
-                if not token.resolve().is_relative_to(Path(spec['native_home']).resolve()):raise ValueError('当前登录路径指向运行目录以外')
-                if token.exists() and token.is_symlink():raise ValueError('当前登录文件不能是符号链接')
+                from account_storage import (
+                    read_working_bytes,
+                    unified_session_flag,
+                    unified_working_file,
+                    working_file,
+                    write_working_bytes,
+                )
+                home_root=Path(spec['native_home']).resolve()
+                for cred_path in (
+                    working_file(spec['native_home']),
+                    unified_working_file(spec['native_home']),
+                    unified_session_flag(spec['native_home']),
+                ):
+                    if not cred_path.resolve().is_relative_to(home_root):raise ValueError('当前登录路径指向运行目录以外')
+                    if cred_path.exists() and cred_path.is_symlink():raise ValueError('当前登录文件不能是符号链接')
                 previous_token=read_working_bytes(spec['native_home'])
                 write_working_bytes(spec['native_home'],None,uid=spec['native_uid'],config_dir=spec['native_config_dir'])
                 s.active=None;s.loaded=None;s.profiles.native_runtime.detach();s.profiles.native_runtime.clear_ignored_login()

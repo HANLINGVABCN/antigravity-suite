@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.14.6 — 2026-12-31
+
+- **完整适配 Antigravity v2.43+ 新版 Unified Session 凭据机制（Windows 与 Linux 通用），彻底修复切号后被残留统一凭据“顶号/锁死”的问题**：
+  - [platform_support/win_cred.py](platform_support/win_cred.py)、[account_storage.py](account_storage.py)、[native_runtime.py](native_runtime.py)、[profile_manager.py](profile_manager.py)、[session_operations.py](session_operations.py)：同步纳管旧槽位（Windows `gemini:antigravity` / `~/.gemini/jetski-standalone-oauth-token`）与新版统一槽位（Windows `gemini:antigravity-unified` / `~/.gemini/jetski-standalone-oauth-token-unified` + `~/.gemini/antigravity-unified-session`）；读取严格对齐官方 `slottedTokenStorage` 优先级，切换旧版存档时自动清理残留的 `gemini:antigravity-unified` 与 `antigravity-unified-session` 标记，切换新版统一存档时反向清理旧槽位，退出登录时两套槽位一并清空；同账号重新切换时若检测到另一槽位存在冲突残留即触发自动自愈；同时跨平台清理 Windows 与 Linux（`~/.config/antigravity/credential-user-scope`）的 `credential-user-scope` 并同步 `app_storage.json`。
+  - [cli_credentials.py](cli_credentials.py)、[discovery.py](discovery.py)、[platform_support/win32.py](platform_support/win32.py)、[oauth_registration.py](oauth_registration.py)：Linux `agy` CLI 共用登录同步维护 `antigravity-oauth-token-unified -> jetski-standalone-oauth-token-unified` 符号链接；本机安装发现识别新版统一凭据；`oauth_registration.py` 支持无密钥动态提取 `UnifiedOAuthConfig` 对应的官方客户端配置以刷新统一会话令牌。
+- **修复 TOS 封禁账号「账号检测正常、额度测试正常、仅预热报 403」的误判问题（Windows 与 Linux 通用）**：
+  - [quota_service.py](quota_service.py)：新增零消耗推理资格探针 `probe_account_entitlement`（发送空 `contents: []` 至 `v1internal:generateContent`——Google 网关先校验账号级 `TOS_VIOLATION` / `VALIDATION_REQUIRED` 返回 403，正常账号在参数校验阶段即返回 400，0 Token 消耗且绝不提前锁定 5h/周配额周期）与结构化 403 分类器 `classify_cloudcode_forbidden`（提取 `google.rpc.ErrorInfo` 的 `reason`/`appeal_url` 并排除 ÜberProxy HTML 误报）；额度查询接入零消耗资格校验，预热命中 `TOS_VIOLATION`/`VALIDATION_REQUIRED` 403 后立即中止后续分组并将配额状态落盘为 `forbidden` 而不再被 200 配额回刷洗白为 `ready`。
+  - [diagnostics.py](diagnostics.py)、[auth_probe.py](auth_probe.py)、[server.py](server.py)：Windows 无窗检测、Windows/Linux 活跃检测与 Linux 隔离检测全部补齐零消耗推理资格校验与 `GetAuthStatus` 的 `tosViolation`/`verificationRequired` 识别；Linux 隔离检测兼容统一会话凭据；检测、额度与预热三处状态双向联动，任一环节确认账号封禁/安全验证后立即同步卡片异常状态与配额状态。
+  - [tests/test_unified_cred_and_tos_detection.py](tests/test_unified_cred_and_tos_detection.py)：新增 Windows/Linux 双槽位切号自愈、CLI 统一符号链接、统一 OAuth 客户端提取、零消耗 TOS 403 / 正常 400 探针及三端联动回归测试。
+
 ## 0.14.5 — 2026-12-29
 
 - **修复持久化共享代理端口（`shared_proxy_port`）被其他程序或系统保留段占用时导致 `sing-box` 启动失败、整个控制中心无法打开的问题**：

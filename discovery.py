@@ -148,7 +148,8 @@ def discover(cfg,proc_root=Path('/proc'),home_candidates=None,binary_candidates=
         if key in seen or home.is_relative_to(data) or config.is_relative_to(data):continue
         seen.add(key)
         token=home/'.gemini/jetski-standalone-oauth-token'
-        if not home.is_dir() or not (config.is_dir() or token.is_file()):continue
+        unified_token=home/'.gemini/jetski-standalone-oauth-token-unified'
+        if not home.is_dir() or not (config.is_dir() or token.is_file() or unified_token.is_file()):continue
         uid=process['uid'] if process else home.stat().st_uid
         env={k:v for k,v in (process['env'] if process else os.environ).items() if k in SESSION_KEYS}
         if not process:

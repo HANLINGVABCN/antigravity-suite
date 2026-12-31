@@ -521,6 +521,33 @@ class SuiteState:
             except Exception:
                 self.diagnostics[target]=dict(status='abnormal',severity='error',reason='可能是检测进程、网络连接或凭据读取异常，请查看服务日志',checked_at=time.time())
         self.detection_tasks[target]=asyncio.create_task(detect())
+    def _sync_diagnostics_from_quota(self, target, result):
+        if not isinstance(result, dict):
+            return
+        if result.get('forbidden'):
+            kind = (
+                'tos_violation' if result.get('tos_violation')
+                else 'validation_required' if result.get('validation_required')
+                else 'forbidden'
+            )
+            self.diagnostics[target] = dict(
+                status='abnormal',
+                severity='error',
+                authorized=False,
+                token_present=True,
+                error_kind=kind,
+                tos_violation=bool(result.get('tos_violation')),
+                validation_required=bool(result.get('validation_required')),
+                ban_reason=result.get('ban_reason') or '',
+                appeal_url=result.get('appeal_url') or '',
+                reason=result.get('error') or '账号受限或已被停用（403）',
+                checked_at=time.time(),
+            )
+        elif result.get('status') == 'ready':
+            prev_diag = self.diagnostics.get(target)
+            if isinstance(prev_diag, dict) and prev_diag.get('error_kind') in ('tos_violation', 'validation_required', 'forbidden'):
+                self.diagnostics.pop(target, None)
+
     def request_quota(self, target):
         target=self.profiles.native_runtime.resolve(target)
         if not self.profiles.get_profile(target): raise ValueError('档案不存在')
@@ -533,9 +560,10 @@ class SuiteState:
             from quota_service import fetch_profile_quota,save_quota_cache
             try:
                 result=await fetch_profile_quota(self,target)
-                if prev.get('last_warmup') and 'last_warmup' not in result:
+                if prev.get('last_warmup') and 'last_warmup' not in result and not result.get('forbidden'):
                     result['last_warmup']=prev['last_warmup']
                 self.quotas[target]=result
+                self._sync_diagnostics_from_quota(target,result)
                 save_quota_cache(self.data,self.quotas)
             except asyncio.CancelledError:
                 raise
@@ -560,6 +588,7 @@ class SuiteState:
             try:
                 result=await warmup_profile_quota(self,target,group=group,force=bool(force))
                 self.quotas[target]=result
+                self._sync_diagnostics_from_quota(target,result)
                 save_quota_cache(self.data,self.quotas)
             except asyncio.CancelledError:
                 raise
@@ -567,7 +596,7 @@ class SuiteState:
                 logging.warning('档案 %s 预热失败：%s', target, exc)
                 failed=dict(prev)
                 failed.update(
-                    status='ready' if prev.get('buckets') else 'error',
+                    status='forbidden' if prev.get('forbidden') else ('ready' if prev.get('buckets') else 'error'),
                     error=str(exc),
                     last_warmup=dict(at=time.time(),ok=False,skipped=False,summary='预热失败：'+str(exc),results=[]),
                 )

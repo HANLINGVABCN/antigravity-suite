@@ -22,7 +22,7 @@ import aiohttp
 
 from account_storage import archive_bytes, parse_token_bytes, read_working_bytes, write_bytes
 from config import atomic_json
-from oauth_registration import resolve_registration
+from oauth_registration import resolve_registration, resolve_unified_registration
 from outbound_proxy import OutboundProxy, open_request_proxy
 
 BASELINE_HUB_VERSION = '2.34.0'
@@ -253,9 +253,113 @@ def _is_validation_challenge(body_text):
 def _is_tos_or_banned(body_text):
     low = str(body_text or '').lower()
     return any(k in low for k in (
-        'tos_violation', 'terms of service', 'account has been suspended', 'account_suspended',
+        'tos_violation', 'terms of service', 'this service has been disabled',
+        'disabled in this account', 'account has been suspended', 'account_suspended',
+        'account_restricted', 'account_disabled', 'admin_suspended',
         'permanently disabled', 'ineligible',
     ))
+
+
+def _safe_https_url(value):
+    text = str(value or '').strip()
+    return text[:300] if text.startswith('https://') else ''
+
+
+def classify_cloudcode_forbidden(body_text):
+    """Classify an HTTP 403 body from Cloud Code endpoints without false-alarming on UberProxy HTML."""
+    raw = str(body_text or '').strip()
+    if _is_uberproxy_or_html(raw):
+        return {
+            'kind': 'uberproxy',
+            'forbidden': False,
+            'tos_violation': False,
+            'validation_required': False,
+            'reason_code': 'UBERPROXY',
+            'appeal_url': '',
+            'validation_url': '',
+            'message': '预热/检测端点不可达（上游网关返回 403，并非账号封禁）',
+        }
+    reason_code = ''
+    appeal_url = ''
+    validation_url = ''
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            err = obj.get('error')
+            details = err.get('details') if isinstance(err, dict) else None
+            if isinstance(details, list):
+                for item in details:
+                    if not isinstance(item, dict):
+                        continue
+                    r = str(item.get('reason') or '').strip()
+                    if r and not reason_code:
+                        reason_code = r
+                    meta = item.get('metadata')
+                    if isinstance(meta, dict):
+                        if not appeal_url:
+                            appeal_url = _safe_https_url(meta.get('appeal_url') or meta.get('appealUrl'))
+                        if not validation_url:
+                            validation_url = _safe_https_url(meta.get('validation_url') or meta.get('validationUrl'))
+    except ValueError:
+        pass
+    low_reason = reason_code.lower()
+    if 'validation_required' in low_reason or _is_validation_challenge(raw):
+        return {
+            'kind': 'validation_required',
+            'forbidden': True,
+            'tos_violation': False,
+            'validation_required': True,
+            'reason_code': reason_code or 'VALIDATION_REQUIRED',
+            'appeal_url': appeal_url,
+            'validation_url': validation_url,
+            'message': '账号触发 Google 安全验证（403）',
+        }
+    if 'tos_violation' in low_reason or _is_tos_or_banned(raw):
+        if 'tos_violation' in low_reason or 'terms of service' in raw.lower() or 'disabled in this account' in raw.lower():
+            msg = '账号已被 Google 停用（违反服务条款 TOS_VIOLATION，403）'
+        else:
+            msg = '账号受限或已被停用（403）'
+        return {
+            'kind': 'tos_violation',
+            'forbidden': True,
+            'tos_violation': True,
+            'validation_required': False,
+            'reason_code': reason_code or 'TOS_VIOLATION',
+            'appeal_url': appeal_url,
+            'validation_url': validation_url,
+            'message': msg,
+        }
+    detail = _extract_upstream_error_message(raw)
+    return {
+        'kind': 'forbidden',
+        'forbidden': True,
+        'tos_violation': False,
+        'validation_required': False,
+        'reason_code': reason_code or 'PERMISSION_DENIED',
+        'appeal_url': appeal_url,
+        'validation_url': validation_url,
+        'message': f'账号无权访问服务（403：{detail}）' if detail else '账号无权访问服务（403 Forbidden）',
+    }
+
+
+def _build_forbidden_quota(info, tier='FREE', raw_tier='', project_id=''):
+    return {
+        'status': 'forbidden',
+        'tier': tier or 'FREE',
+        'raw_tier': str(raw_tier or ''),
+        'project_id': project_id or '',
+        'fetched_at': time.time(),
+        'buckets': [],
+        'models': [],
+        'warmup_models': {},
+        'warmup_candidates': {},
+        'forbidden': True,
+        'tos_violation': bool(info.get('tos_violation')),
+        'validation_required': bool(info.get('validation_required')),
+        'ban_reason': str(info.get('reason_code') or ''),
+        'appeal_url': str(info.get('appeal_url') or info.get('validation_url') or ''),
+        'error': str(info.get('message') or '账号受限或无权访问（403 Forbidden）'),
+    }
 
 
 def _parse_iso_future(iso_str):
@@ -603,7 +707,10 @@ async def _ensure_access_token(state, p_id, client, bridge_url, used_proxy_kind=
     if not isinstance(refresh, str) or not refresh.strip():
         raise ValueError('该配置缺少可续期的刷新令牌，请重新授权')
 
-    client_id, client_secret = await asyncio.to_thread(resolve_registration, state.cfg)
+    if stored.get('unified'):
+        client_id, client_secret = await asyncio.to_thread(resolve_unified_registration, state.cfg)
+    else:
+        client_id, client_secret = await asyncio.to_thread(resolve_registration, state.cfg)
     params = {
         'client_id': client_id,
         'refresh_token': refresh,
@@ -701,7 +808,105 @@ async def _resolve_project_and_tier(client, bridge_url, access_token, user_agent
     return project_id, normalize_subscription_tier(raw_tier or 'free-tier'), raw_tier
 
 
-async def _fetch_profile_quota_via(state, p_id, client, bridge_url, user_agent, used_proxy_kind='direct'):
+async def probe_account_entitlement(client, bridge_url, access_token, user_agent, project_id, email, model_id=None):
+    """Zero-token inference gate check: sends generateContent with empty contents[].
+
+    Google evaluates account-level TOS_VIOLATION / VALIDATION_REQUIRED (HTTP 403) before
+    validating request.contents (HTTP 400 INVALID_ARGUMENT). Healthy accounts therefore
+    return 400/404 with 0 tokens billed and never lock 5h/weekly quota windows, while
+    TOS-banned accounts immediately surface 403 even when loadCodeAssist/quota return 200.
+    """
+    ua_name, _ = resolve_account_fingerprint(email)
+    body = {
+        'model': model_id or FALLBACK_WARMUP_MODELS['gemini'],
+        'userAgent': ua_name,
+        'requestType': 'agent',
+        'request': {'contents': []},
+    }
+    if project_id:
+        body['project'] = project_id
+    endpoints = tuple(base + ':generateContent' for base in WARMUP_BASE_URLS)
+    status, data, _ = await _post_json_endpoints(
+        client, bridge_url, endpoints, access_token, user_agent, body
+    )
+    if status == 403 and isinstance(data, str):
+        info = classify_cloudcode_forbidden(data)
+        if info['kind'] == 'uberproxy':
+            return dict(info, checked=False, allowed=None)
+        return dict(info, checked=True, allowed=False)
+    if status in (200, 400, 404, 422):
+        return {
+            'checked': True,
+            'allowed': True,
+            'kind': 'ok',
+            'forbidden': False,
+            'tos_violation': False,
+            'validation_required': False,
+            'reason_code': '',
+            'appeal_url': '',
+            'validation_url': '',
+            'message': '',
+        }
+    if status == 401:
+        return {
+            'checked': True,
+            'allowed': False,
+            'kind': 'unauthorized',
+            'forbidden': False,
+            'tos_violation': False,
+            'validation_required': False,
+            'reason_code': 'UNAUTHENTICATED',
+            'appeal_url': '',
+            'validation_url': '',
+            'message': 'Google 凭据已失效（401），请重新授权',
+        }
+    return {
+        'checked': False,
+        'allowed': None,
+        'kind': 'inconclusive',
+        'forbidden': False,
+        'tos_violation': False,
+        'validation_required': False,
+        'reason_code': '',
+        'appeal_url': '',
+        'validation_url': '',
+        'message': '',
+    }
+
+
+async def probe_profile_entitlement(state, p_id, proxy_target=None):
+    """Run zero-token Cloud Code entitlement/TOS probe over the profile's bound proxy."""
+    profile = state.profiles.get_profile(p_id)
+    if not profile:
+        raise ValueError('档案不存在')
+    if proxy_target is None:
+        proxy_target = state.proxy_target(profile) if hasattr(state, 'proxy_target') else state.proxy_url(profile)
+    user_agent = await asyncio.to_thread(resolve_hub_user_agent, state.cfg)
+    async with open_request_proxy(state, proxy_target, allow_system_proxy=True) as (bridge_url, used_proxy_kind), aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20, sock_connect=12), trust_env=False
+    ) as client:
+        access_token, email, stored_project, _ = await _ensure_access_token(
+            state, p_id, client, bridge_url, used_proxy_kind=used_proxy_kind
+        )
+        project_id = stored_project
+        if not project_id:
+            cached = state.quotas.get(p_id) if isinstance(getattr(state, 'quotas', None), dict) else None
+            project_id = (cached or {}).get('project_id') or None
+        if not project_id:
+            _, ide_type = resolve_account_fingerprint(email)
+            project_id, _, _ = await _resolve_project_and_tier(
+                client, bridge_url, access_token, user_agent, ide_type, fallback_project=stored_project
+            )
+        cached = state.quotas.get(p_id) if isinstance(getattr(state, 'quotas', None), dict) else None
+        probe_model = ((cached or {}).get('warmup_models') or {}).get('gemini') or FALLBACK_WARMUP_MODELS['gemini']
+        return await probe_account_entitlement(
+            client, bridge_url, access_token, user_agent, project_id, email, model_id=probe_model
+        )
+
+
+async def _fetch_profile_quota_via(
+    state, p_id, client, bridge_url, user_agent, used_proxy_kind='direct', check_entitlement=True
+):
     access_token, email, stored_project, _ = await _ensure_access_token(
         state, p_id, client, bridge_url, used_proxy_kind=used_proxy_kind
     )
@@ -720,23 +925,11 @@ async def _fetch_profile_quota_via(state, p_id, client, bridge_url, user_agent, 
 
     for st_code, payload in ((summary_status, summary_data), (models_status, models_data)):
         if st_code == 403 and isinstance(payload, str):
-            if _is_uberproxy_or_html(payload):
+            info = classify_cloudcode_forbidden(payload)
+            if info['kind'] == 'uberproxy':
                 continue
-            is_val = _is_validation_challenge(payload)
-            if is_val or _is_tos_or_banned(payload) or (summary_status != 200 and models_status != 200):
-                return {
-                    'status': 'forbidden',
-                    'tier': tier,
-                    'raw_tier': raw_tier,
-                    'project_id': project_id or '',
-                    'fetched_at': time.time(),
-                    'buckets': [],
-                    'models': [],
-                    'warmup_models': {},
-                    'forbidden': True,
-                    'validation_required': is_val,
-                    'error': '账号触发 Google 安全验证（403）' if is_val else '账号无权访问配额接口（403 Forbidden）',
-                }
+            if info['validation_required'] or info['tos_violation'] or (summary_status != 200 and models_status != 200):
+                return _build_forbidden_quota(info, tier=tier, raw_tier=raw_tier, project_id=project_id)
 
     if summary_status != 200 and models_status != 200:
         if not summary_status and not models_status:
@@ -745,13 +938,23 @@ async def _fetch_profile_quota_via(state, p_id, client, bridge_url, user_agent, 
         err_code = summary_status or models_status or '网络异常'
         raise ValueError(f'查询配额失败（HTTP {err_code}），请检查代理节点与账号授权状态')
 
-    return parse_quota_payload(
+    parsed = parse_quota_payload(
         summary_data if summary_status == 200 and isinstance(summary_data, dict) else {},
         models_data if models_status == 200 and isinstance(models_data, dict) else {},
         tier=tier,
         raw_tier=raw_tier,
         project_id=project_id,
     )
+    if check_entitlement:
+        probe_model = (parsed.get('warmup_models') or {}).get('gemini') or FALLBACK_WARMUP_MODELS['gemini']
+        entitlement = await probe_account_entitlement(
+            client, bridge_url, access_token, user_agent, project_id, email, model_id=probe_model
+        )
+        if entitlement.get('forbidden'):
+            return _build_forbidden_quota(
+                entitlement, tier=parsed['tier'], raw_tier=parsed['raw_tier'], project_id=parsed['project_id']
+            )
+    return parsed
 
 
 async def fetch_profile_quota(state, p_id):
@@ -880,33 +1083,44 @@ async def _send_single_warmup(client, bridge_url, access_token, user_agent, proj
                         if resp.status == 404:
                             return False, 404, f'模型 {model_id} 不可用或已下线（404）'
                         if resp.status == 403:
-                            if _is_uberproxy_or_html(body):
-                                return False, 403, '预热端点不可达（上游网关返回 403，并非账号封禁）'
-                            if _is_validation_challenge(body):
-                                return False, 403, '账号触发 Google 安全验证（403）'
-                            if _is_tos_or_banned(body):
-                                return False, 403, '账号受限或无权访问（403）'
+                            info = classify_cloudcode_forbidden(body)
+                            if info['kind'] == 'uberproxy':
+                                return False, 403, '预热端点不可达（上游网关返回 403，并非账号封禁）', info
+                            if info['kind'] in ('validation_required', 'tos_violation'):
+                                return False, 403, info['message'], info
                             detail = _extract_upstream_error_message(body)
-                            return False, 403, (f'模型 {model_id} 请求被拒（403：{detail}）' if detail else f'模型 {model_id} 请求被拒（403）')
+                            msg = f'模型 {model_id} 请求被拒（403：{detail}）' if detail else f'模型 {model_id} 请求被拒（403）'
+                            return False, 403, msg, info
                         if resp.status in (429, 500, 502, 503, 504):
                             continue
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
                     last_text = str(exc)
                     continue
-        return False, last_status, (last_text[:200] or '上游请求失败')
+        return False, last_status, (last_text[:200] or '上游请求失败'), None
 
-    ok, status, msg = await _attempt(minimal_thinking=False)
+    res_tuple = await _attempt(minimal_thinking=False)
+    ok, status, msg = res_tuple[0], res_tuple[1], res_tuple[2]
+    info = res_tuple[3] if len(res_tuple) > 3 else None
     # Some thinking-mandatory models reject maxOutputTokens=1 with 400; retry once with minimal thinking budget.
     if not ok and status == 400 and any(k in msg.lower() for k in ('thinking', 'maxoutputtokens', 'max_output_tokens', 'budget')):
-        ok, status, msg = await _attempt(minimal_thinking=True)
+        res_tuple = await _attempt(minimal_thinking=True)
+        ok, status, msg = res_tuple[0], res_tuple[1], res_tuple[2]
+        info = res_tuple[3] if len(res_tuple) > 3 else None
 
-    return {
+    out = {
         'model': model_id,
         'ok': ok,
         'status': status,
         'message': msg,
         'duration_ms': int((time.monotonic() - started) * 1000),
     }
+    if isinstance(info, dict):
+        out['error_kind'] = info.get('kind', '')
+        if info.get('reason_code'):
+            out['reason_code'] = info['reason_code']
+        if info.get('appeal_url') or info.get('validation_url'):
+            out['appeal_url'] = info.get('appeal_url') or info.get('validation_url')
+    return out
 
 
 async def warmup_profile_quota(state, p_id, group='all', force=True):
@@ -938,7 +1152,16 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
                 state, p_id, client, bridge_url, user_agent, used_proxy_kind=used_proxy_kind
             )
         if cached.get('forbidden'):
-            raise ValueError(cached.get('error') or '账号受限（403），无法预热')
+            blocked = dict(cached)
+            err_msg = blocked.get('error') or '账号受限（403），无法预热'
+            blocked['last_warmup'] = {
+                'at': time.time(),
+                'ok': False,
+                'skipped': False,
+                'summary': f'预热未生效（{err_msg}）',
+                'results': [],
+            }
+            return blocked
 
         warmup_models = {
             g: mid for g, mid in (cached.get('warmup_models') or {}).items()
@@ -992,6 +1215,7 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
             project_id, _, _ = await _resolve_project_and_tier(
                 client, bridge_url, access_token, user_agent, ide_type, fallback_project=stored_project
             )
+        account_forbidden = None
         for grp in target_groups:
             latest_quota = None
             cand_list = list(warmup_candidates.get(grp) or [])
@@ -1018,7 +1242,8 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
                     for attempt in range(2):
                         try:
                             latest_quota = await _fetch_profile_quota_via(
-                                state, p_id, client, bridge_url, user_agent, used_proxy_kind=used_proxy_kind
+                                state, p_id, client, bridge_url, user_agent,
+                                used_proxy_kind=used_proxy_kind, check_entitlement=False,
                             )
                             verify_err = None
                             break
@@ -1051,14 +1276,36 @@ async def warmup_profile_quota(state, p_id, group='all', force=True):
                     break
             res['group'] = grp
             results.append(res)
+            if (
+                not res['ok']
+                and res['status'] == 403
+                and res.get('error_kind') in ('tos_violation', 'validation_required')
+            ):
+                account_forbidden = res
+                break
 
+        if account_forbidden is not None:
+            ek = account_forbidden.get('error_kind')
+            updated = _build_forbidden_quota(
+                {
+                    'tos_violation': ek == 'tos_violation',
+                    'validation_required': ek == 'validation_required',
+                    'reason_code': account_forbidden.get('reason_code') or ('TOS_VIOLATION' if ek == 'tos_violation' else 'PERMISSION_DENIED'),
+                    'appeal_url': account_forbidden.get('appeal_url') or '',
+                    'message': account_forbidden.get('message') or '账号受限或已被停用（403）',
+                },
+                tier=cached.get('tier', 'FREE'),
+                raw_tier=cached.get('raw_tier', ''),
+                project_id=project_id or cached.get('project_id', ''),
+            )
         # Re-fetch final quota if not just refreshed during verification, reusing the SAME bridge/session.
-        if latest_quota is None:
+        elif latest_quota is None:
             if _WARMUP_VERIFY_DELAY > 0 and any(r['ok'] for r in results):
                 await asyncio.sleep(min(_WARMUP_VERIFY_DELAY, 0.6))
             try:
                 updated = await _fetch_profile_quota_via(
-                    state, p_id, client, bridge_url, user_agent, used_proxy_kind=used_proxy_kind
+                    state, p_id, client, bridge_url, user_agent,
+                    used_proxy_kind=used_proxy_kind, check_entitlement=not any(r['ok'] for r in results),
                 )
             except Exception:
                 updated = dict(cached)
@@ -1107,7 +1354,8 @@ def save_quota_cache(data_dir, quotas):
             for k in (
                 'status', 'tier', 'raw_tier', 'project_id', 'fetched_at',
                 'buckets', 'models', 'warmup_models', 'warmup_candidates', 'forbidden',
-                'validation_required', 'error', 'last_warmup',
+                'tos_violation', 'validation_required', 'ban_reason', 'appeal_url',
+                'error', 'last_warmup',
             )
             if k in item
         }

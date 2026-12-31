@@ -2,7 +2,9 @@
 
 Windows Antigravity (language_server.exe via go-keyring) stores its active Google OAuth
 credential in Windows Generic Credential Manager under TargetName="gemini:antigravity"
-rather than relying solely on ~/.gemini/jetski-standalone-oauth-token.
+(legacy) or TargetName="gemini:antigravity-unified" (v2.43+ unified session, active when
+~/.gemini/antigravity-unified-session exists) rather than relying solely on
+~/.gemini/jetski-standalone-oauth-token*.
 """
 import base64
 import ctypes
@@ -16,6 +18,8 @@ IS_WINDOWS = sys.platform == 'win32'
 
 ACTIVE_TARGET = 'gemini:antigravity'
 ACTIVE_USERNAME = 'antigravity'
+UNIFIED_TARGET = 'gemini:antigravity-unified'
+UNIFIED_USERNAME = 'antigravity-unified'
 CRED_TYPE_GENERIC = 1
 CRED_PERSIST_LOCAL_MACHINE = 2
 CRED_MAX_CREDENTIAL_BLOB_SIZE = 2560
@@ -177,20 +181,35 @@ def write_win_credential(raw_bytes, target=ACTIVE_TARGET, username=ACTIVE_USERNA
     return True
 
 
-def sync_windows_profile_files(config_dir, email=None, clear_scope=True):
-    """Clear Antigravity credential-user-scope and sync onboarding lastLoginUsername."""
-    if not config_dir:
-        return
-    base = Path(config_dir)
-    if not base.is_dir() or base.is_symlink():
-        return
+def sync_windows_profile_files(config_dir, email=None, clear_scope=True, home=None, uid=None):
+    """Clear Antigravity credential-user-scope (Windows & Linux) and sync onboarding lastLoginUsername."""
+    scope_candidates = []
+    base = Path(config_dir) if config_dir else None
+    if base and base.is_dir() and not base.is_symlink():
+        scope_candidates.append(base / 'credential-user-scope')
+    if home:
+        home_path = Path(home)
+        if home_path.is_dir() and not home_path.is_symlink():
+            linux_scope_dir = home_path / '.config' / 'antigravity'
+            if linux_scope_dir.is_dir() and not linux_scope_dir.is_symlink():
+                scope_candidates.append(linux_scope_dir / 'credential-user-scope')
     if clear_scope:
-        scope = base / 'credential-user-scope'
-        if scope.exists() and not scope.is_symlink() and scope.is_file():
+        seen_scopes = set()
+        for scope in scope_candidates:
             try:
-                unlink_with_retry(scope)
+                key = str(scope.resolve()).lower() if IS_WINDOWS else str(scope.resolve())
             except OSError:
-                pass
+                key = str(scope)
+            if key in seen_scopes:
+                continue
+            seen_scopes.add(key)
+            if scope.exists() and not scope.is_symlink() and scope.is_file():
+                try:
+                    unlink_with_retry(scope)
+                except OSError:
+                    pass
+    if not base or not base.is_dir() or base.is_symlink():
+        return
     storage = base / 'app_storage.json'
     if storage.exists() and not storage.is_symlink() and storage.is_file():
         try:
@@ -216,6 +235,9 @@ def sync_windows_profile_files(config_dir, email=None, clear_scope=True):
                         changed = True
             if changed:
                 payload = json.dumps(obj, ensure_ascii=False, indent=2).encode('utf-8')
-                atomic_write_bytes(storage, payload, mode=0o600)
+                atomic_write_bytes(storage, payload, mode=0o600, uid=uid)
         except (OSError, ValueError):
             pass
+
+
+sync_profile_files = sync_windows_profile_files

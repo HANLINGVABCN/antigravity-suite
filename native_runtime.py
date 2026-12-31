@@ -157,6 +157,7 @@ class NativeRuntime:
     def activate(self, profile_id):
         from account_storage import (
             archive_bytes,
+            has_working_slot_conflict,
             parse_token_bytes,
             read_working_bytes,
             write_working_bytes,
@@ -172,12 +173,15 @@ class NativeRuntime:
         target_meta=parse_token_bytes(target_bytes)
         if already_bound:
             needs_sync=False
-            if profile.get('kind')!='existing' and is_windows_native_home(spec['native_home']):
-                current_meta=parse_token_bytes(read_working_bytes(spec['native_home']))
-                if target_meta is not None:
-                    needs_sync=(not current_meta) or (current_meta['full_fingerprint']!=target_meta['full_fingerprint'])
-                elif target_bytes is None:
-                    needs_sync=current_meta is not None
+            if profile.get('kind')!='existing':
+                if has_working_slot_conflict(spec['native_home'], target_bytes):
+                    needs_sync=True
+                elif is_windows_native_home(spec['native_home']):
+                    current_meta=parse_token_bytes(read_working_bytes(spec['native_home']))
+                    if target_meta is not None:
+                        needs_sync=(not current_meta) or (current_meta['full_fingerprint']!=target_meta['full_fingerprint'])
+                    elif target_bytes is None:
+                        needs_sync=current_meta is not None
             if not needs_sync:
                 self.manager.cli_credentials.ensure(spec,prefer_native=True);return True
         self.manager.cli_credentials.stop(spec)

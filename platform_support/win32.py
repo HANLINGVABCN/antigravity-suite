@@ -869,15 +869,24 @@ def win_discover(cfg, home_candidates=None, binary_candidates=None):
             continue
         seen_homes.add(key)
         token = home_r / '.gemini' / 'jetski-standalone-oauth-token'
+        unified_token = home_r / '.gemini' / 'jetski-standalone-oauth-token-unified'
         has_wincred = False
         if IS_WINDOWS:
             try:
-                from platform_support.win_cred import is_windows_native_home, read_win_credential
+                from platform_support.win_cred import (
+                    ACTIVE_TARGET,
+                    UNIFIED_TARGET,
+                    is_windows_native_home,
+                    read_win_credential,
+                )
                 if is_windows_native_home(home_r):
-                    has_wincred = read_win_credential() is not None
+                    has_wincred = (
+                        read_win_credential(ACTIVE_TARGET) is not None
+                        or read_win_credential(UNIFIED_TARGET) is not None
+                    )
             except Exception:
                 has_wincred = False
-        if not home_r.is_dir() or not (config_r.is_dir() or token.is_file() or has_wincred):
+        if not home_r.is_dir() or not (config_r.is_dir() or token.is_file() or unified_token.is_file() or has_wincred):
             continue
         binary = proc['executable'] if proc and any(r['path'].lower() == proc['executable'].lower() and r['usable'] for r in reports) else selected
         results.append(dict(

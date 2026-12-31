@@ -76,6 +76,19 @@ class CliCredentials:
             raise ValueError('CLI 登录文件已指向其他位置，未覆盖；请检查原链接')
         return source, alias
 
+    @staticmethod
+    def unified_paths(spec):
+        home = Path(spec['native_home']).resolve()
+        root = home / '.gemini'
+        folder = root / 'antigravity-cli'
+        source = root / 'jetski-standalone-oauth-token-unified'
+        alias = folder / 'antigravity-oauth-token-unified'
+        if any(path.is_symlink() for path in (root, folder, source)):
+            raise ValueError('CLI 共用登录路径不能指向其他目录或文件')
+        if alias.is_symlink() and alias.resolve() != source:
+            raise ValueError('CLI 统一登录文件已指向其他位置，未覆盖；请检查原链接')
+        return source, alias
+
     def preserve_distinct_login(self,metadata,raw):
         from account_storage import TOKEN,write_bytes
         for profile in self.manager.list_profiles():
@@ -91,12 +104,7 @@ class CliCredentials:
         except (KeyError, TypeError, ValueError, OverflowError):
             return 0
 
-    def ensure(self, spec, prefer_native=False):
-        if IS_WINDOWS:
-            return False
-        if not self.binary(spec['native_home']):
-            return False
-        source, alias = self.paths(spec)
+    def _ensure_link_pair(self, source, alias, uid, prefer_native=False, is_unified=False, home=None):
         if alias.is_symlink():
             return True
         import json
@@ -121,13 +129,15 @@ class CliCredentials:
             if alias.read_bytes() != alias_before:
                 raise ValueError('CLI 凭据正在更新，请稍后重试共用登录')
             if native and cli['fingerprint']!=native['fingerprint']:self.preserve_distinct_login(cli,alias_before)
-        uid = spec['native_uid']
         import pwd
         gid = pwd.getpwuid(uid).pw_gid
         if adopt:
             if source.exists() and source.read_bytes() != source_before:
                 raise ValueError('桌面凭据正在更新，请稍后重试 CLI 共用登录')
             atomic_json(source, json.loads(alias_before), uid=uid)
+            if is_unified and home is not None:
+                from account_storage import unified_session_flag, write_bytes
+                write_bytes(unified_session_flag(home), b'', uid=uid)
         safe_ensure_dir(source.parent, mode=0o700, uid=uid)
         safe_ensure_dir(alias.parent, mode=0o700, uid=uid)
         fd, temporary = tempfile.mkstemp(dir=alias.parent, prefix='.shared-cli-login-')
@@ -143,6 +153,23 @@ class CliCredentials:
             if os.path.lexists(temporary):
                 os.unlink(temporary)
         return True
+
+    def ensure(self, spec, prefer_native=False):
+        if IS_WINDOWS:
+            return False
+        if not self.binary(spec['native_home']):
+            return False
+        uid = spec['native_uid']
+        source, alias = self.paths(spec)
+        unified_source, unified_alias = self.unified_paths(spec)
+        legacy_ok = self._ensure_link_pair(source, alias, uid, prefer_native=prefer_native, is_unified=False)
+        if not legacy_ok:
+            return False
+        unified_ok = self._ensure_link_pair(
+            unified_source, unified_alias, uid,
+            prefer_native=prefer_native, is_unified=True, home=spec['native_home'],
+        )
+        return bool(unified_ok)
 
     def stop(self, spec):
         binary = self.binary(spec['native_home'])
