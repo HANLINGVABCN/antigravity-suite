@@ -1,6 +1,6 @@
 aiohttp>=3.13.5,<3.14; python_version < "3.10"
 aiohttp>=3.14.5,<4; python_version >= "3.10"
 aiohttp-socks>=0.12.0,<1
-python-socks[asyncio]>=2.4.3,<3
-qrcode>=8.2,<9
+python-socks[asyncio]>=3.2.2,<4
+qrcode>=8.3.1,<9
 psutil>=6.0,<8; sys_platform == "win32"
