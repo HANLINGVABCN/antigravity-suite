@@ -82,7 +82,7 @@ jobs:
           python tools/build_windows_package.py @extra
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: antigravity-suite-windows-packages
           path: |
